@@ -1,0 +1,6 @@
+# Optional CPU speaker diarization runtime (NVIDIA Nemotron 3 Diarization)
+# On Windows/Linux without needing CUDA PyTorch, install CPU wheels:
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch
+numpy>=1.26.0
+torch>=2.4.0
+transformers>=4.48.0

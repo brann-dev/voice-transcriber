@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Transcriber
+Comment=Private local meeting & audio transcriber
+Exec=/usr/bin/env python3 /path/to/voice-transcriber/launcher.py
+Terminal=false
+Categories=AudioVideo;Office;Utility;
