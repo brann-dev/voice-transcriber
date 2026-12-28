@@ -10,7 +10,7 @@ export interface HardwareInfo {
   vram_gb: number
   llama_server: string
   ffmpeg: string
-  diarize_runtime: { available: boolean; missing: string[] }
+  diarize_runtime: { available: boolean; source: 'app' | 'bundled' | ''; missing: string[] }
   windows_loopback_ready: boolean
   data_dir: string
 }
@@ -62,14 +62,33 @@ export interface DownloadState {
   active: boolean
   target: string
   label: string
-  phase: 'idle' | 'downloading' | 'extracting' | 'done' | 'error' | 'cancelled'
+  phase: 'idle' | 'downloading' | 'extracting' | 'installing' | 'done' | 'error' | 'cancelled'
   file: string
   downloaded: number
   total: number
   percent: number
+  indeterminate: boolean
   message: string
   error: string
+  queue: { target: string; label: string }[]
+  batch_done: number
+  batch_total: number
   updated: number
+}
+
+export interface QuickItem {
+  target: string
+  label: string
+  detail: string
+  size_gb: number
+  done: boolean
+}
+
+export interface QuickSetup {
+  ready: boolean
+  items: QuickItem[]
+  optional: (QuickItem & { suggested: boolean })[]
+  total_gb: number
 }
 
 export interface TranscriptLine {
@@ -78,8 +97,15 @@ export interface TranscriptLine {
   text: string
 }
 
+/** Loudness for the meters, 0 to 1; null when that source is not in use. */
+export interface Levels {
+  mic: number | null
+  speakers: number | null
+}
+
 export interface LiveSession {
   id: number
+  kind: 'live' | 'file'
   phase: 'starting' | 'listening' | 'stopping' | 'done' | 'error'
   about: string
   began: number
@@ -92,6 +118,10 @@ export interface LiveSession {
   lines: TranscriptLine[]
   messages: string[]
   error: string
+  pending: number
+  audio_seconds: number
+  total_seconds: number
+  levels: Levels
 }
 
 export interface MeetingSummary {
@@ -117,8 +147,11 @@ export interface OpenedMeeting {
 }
 
 export interface AppStateSnapshot {
+  version: string
+  can_quit: boolean
   hardware: HardwareInfo
   catalog: ModelItem[]
+  quick_setup: QuickSetup
   settings: AppSettings
   devices: DevicesInfo
   download: DownloadState

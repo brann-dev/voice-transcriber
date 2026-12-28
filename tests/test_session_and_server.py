@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -201,9 +202,11 @@ class TestSessionAndServer(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    @unittest.skipIf(sys.platform == "win32", "the stand-in engine is a script, which Windows cannot start")
     def test_local_llm_generate_section_and_shutdown(self):
         fake = """#!/usr/bin/env python3
-import http.server, json, sys
+import http.server, json, socketserver, sys
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 port = int(sys.argv[sys.argv.index("--port") + 1])
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass

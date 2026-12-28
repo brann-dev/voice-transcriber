@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voice-transcriber"
-version = "0.1.1"
+version = "0.2.0"
 description = "Private, local-first meeting and audio transcriber powered by llama.cpp (Cohere Transcribe 2.0 & Qwen3-ASR)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -15,16 +15,21 @@ dependencies = []
 tray = [
   "pystray>=0.19.5",
   "Pillow>=10.4.0",
+  "truststore==0.10.5 ; sys_platform == 'win32' or sys_platform == 'darwin'",
 ]
 windows = [
   "PyAudioWPatch>=0.2.12.9",
   "pystray>=0.19.5",
   "Pillow>=10.4.0",
-]
-diarize = [
+  "truststore==0.10.5",
   "numpy>=1.26.0",
-  "torch>=2.4.0",
-  "transformers>=4.48.0",
+]
+# Only for a copy that carries speaker labels inside itself. The app otherwise fetches exactly
+# these versions on its own when Speaker Labels are added (transcriber/runtime.py).
+diarize = [
+  "numpy==2.5.4",
+  "torch==2.15.0",
+  "transformers==5.23.0",
 ]
 build = [
   "pyinstaller>=6.10.0",

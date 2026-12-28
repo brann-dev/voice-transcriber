@@ -1,19 +1,13 @@
 """Unified local llama-server ASR engine for Cohere Transcribe 2.0/Nano and Qwen3-ASR."""
 from __future__ import annotations
 
-import atexit
 import base64
-import collections
 import io
 import json
-import os
 import re
 import secrets
-import socket
 import struct
 import subprocess
-import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -21,12 +15,18 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from . import catalog, paths
+from . import catalog, engine, paths
 
 RATE = 16000
 MAX_CHUNK_SECONDS = 28
 SEARCH_SECONDS = 5
-CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+CREATE_NO_WINDOW = engine.CREATE_NO_WINDOW
+# Nothing at all on the graphics card: "-ngl 0" alone would still leave the model's audio reader there.
+ON_THE_PROCESSOR = ["-ngl", "0", "--device", "none", "--no-mmproj-offload"]
+NO_GRAPHICS_CARD = (
+    "The graphics card could not be used, so the speech model runs on the processor this time. That is slower, "
+    "but everything is still written down. If it happens every time, update the driver of your graphics card."
+)
 
 
 def validate_language(model_id: str, code: str) -> str:
@@ -120,10 +120,19 @@ def multipart_form(
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+_free_port = engine.free_port
+
+
+def _post(url: str, data: bytes, content_type: str, api_key: str, timeout: float) -> Any:
+    headers = {"Content-Type": content_type}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with engine.LOCAL.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(engine.read_error(err)) from err
 
 
 def _parse_qwen_output(text: str) -> tuple[str, str]:
@@ -144,6 +153,7 @@ def transcribe_wav_via_server(
     context_prompt: str = "",
     max_tokens: int = 1000,
     timeout: float = 180.0,
+    api_key: str = "",
 ) -> tuple[str, str]:
     """Transcribe a single <=28 s WAV buffer via llama-server; returns (text, detected_lang)."""
     base = base_url.rstrip("/")
@@ -163,13 +173,8 @@ def transcribe_wav_via_server(
             "temperature": 0,
             "max_tokens": int(max_tokens),
         }
-        req = urllib.request.Request(
-            f"{base}/v1/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        body = _post(f"{base}/v1/chat/completions", json.dumps(payload).encode("utf-8"),
+                     "application/json", api_key, timeout)
         choices = body.get("choices") or []
         content = (choices[0].get("message") or {}).get("content") if choices else ""
         return (content or "").strip(), language
@@ -184,13 +189,7 @@ def transcribe_wav_via_server(
     if family == "qwen_asr" and context_prompt.strip():
         fields["prompt"] = context_prompt.strip()
     data, ctype = multipart_form(fields, "file", "piece.wav", wav_bytes)
-    req = urllib.request.Request(
-        f"{base}/v1/audio/transcriptions",
-        data=data,
-        headers={"Content-Type": ctype},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    body = _post(f"{base}/v1/audio/transcriptions", data, ctype, api_key, timeout)
     raw = (body.get("text") or "").strip()
     if family == "qwen_asr":
         text, detected = _parse_qwen_output(raw)
@@ -199,7 +198,7 @@ def transcribe_wav_via_server(
 
 
 class ASRServer:
-    """Lifecycle manager for one warm llama-server process serving any catalog ASR model."""
+    """One warm llama-server serving a catalog speech model for the length of a meeting or a file."""
 
     def __init__(
         self,
@@ -210,7 +209,7 @@ class ASRServer:
         model_file: Path | None = None,
         mmproj_file: Path | None = None,
         port: int | None = None,
-        startup_timeout: float = 90.0,
+        startup_timeout: float = 180.0,
     ):
         if model_id not in catalog.MODEL_BY_ID or catalog.MODEL_BY_ID[model_id].kind != "asr":
             raise ValueError(f"Unknown ASR model: {model_id}")
@@ -223,112 +222,84 @@ class ASRServer:
         else:
             found = catalog.installed_files(model_id, root)
             if not found:
-                raise RuntimeError(f"{self.spec.name} is not downloaded yet. Install it on the Models & Setup tab.")
+                raise RuntimeError(f"{self.spec.name} is not downloaded yet. Download it under Setup.")
             self.model_file = Path(found["model_file"])
             self.mmproj_file = Path(found["mmproj_file"]) if found.get("mmproj_file") else None
-
-        self.port = int(port) if port else None
+        self._port = int(port) if port else None
         self.startup_timeout = float(startup_timeout)
-        self.proc: subprocess.Popen[bytes] | None = None
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
-        self._registered = False
+        self._server: engine.LlamaServer | None = None
+        self._closed = False
+        self.note = ""                  # something the user should know about how it was started
+
+    @property
+    def proc(self) -> subprocess.Popen[bytes] | None:
+        return self._server.proc if self._server else None
+
+    @property
+    def port(self) -> int | None:
+        return self._server.port if self._server else self._port
 
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def _drain_stderr(self, pipe: Any) -> None:
-        try:
-            for raw in pipe:
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    self._stderr_tail.append(line)
-        except OSError:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except OSError:
-                pass
-
     def start(self) -> ASRServer:
-        if self.proc is not None and self.proc.poll() is None:
+        if self._server is not None and self._server.alive():
             return self
         if not self.binary or not self.binary.is_file():
-            raise RuntimeError("llama-server is not installed yet. Click 'Install llama.cpp' on the Models & Setup tab.")
+            raise RuntimeError("The engine is not installed yet. Install it under Setup, step 1.")
         if not self.model_file.is_file():
-            raise RuntimeError(f"Model file missing: {self.model_file}")
+            raise RuntimeError(f"The files of {self.spec.name} are missing. Download it again under Setup.")
         if self.spec.needs_mmproj and (not self.mmproj_file or not self.mmproj_file.is_file()):
-            raise RuntimeError(f"Audio projector (mmproj) file missing for {self.spec.name}.")
-
-        if not self.port:
-            self.port = _free_port()
-        self._stderr_tail.clear()
-
-        cmd = [
-            str(self.binary),
-            "-m", str(self.model_file),
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "-np", "1",
-            "-ngl", "auto",
-        ]
-        if self.mmproj_file:
-            cmd += ["--mmproj", str(self.mmproj_file)]
-
-        kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
-            "cwd": str(self.binary.parent),
-        }
-        if sys.platform == "win32":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
-        else:
-            kwargs["start_new_session"] = True
-
-        self.proc = subprocess.Popen(cmd, **kwargs)
-        if not self._registered:
-            atexit.register(self.close)
-            self._registered = True
-        threading.Thread(target=self._drain_stderr, args=(self.proc.stderr,), daemon=True).start()
+            raise RuntimeError(f"A file of {self.spec.name} is missing (its audio reader). Download it again under Setup.")
+        self._server = self._engine(["-ngl", "auto"])
+        self._port = None               # a restart takes a fresh port
+        begun = time.monotonic()
         try:
-            self._wait_ready()
-        except BaseException:
-            self.close()
-            raise
+            self._server.start()
+        except RuntimeError as err:
+            # The graphics driver may be what failed: once more without it. Not after a Stop, and not
+            # when the time ran out, which would only make the user wait as long again.
+            if self._closed or time.monotonic() - begun >= self.startup_timeout:
+                raise
+            self._server = self._engine(ON_THE_PROCESSOR)
+            try:
+                self._server.start()
+            except RuntimeError:
+                raise err from None
+            self.note = NO_GRAPHICS_CARD
         return self
 
-    def _wait_ready(self) -> None:
-        deadline = time.monotonic() + self.startup_timeout
-        health_url = f"{self.base_url}/health"
-        while time.monotonic() < deadline:
-            if self.proc is None or self.proc.poll() is not None:
-                code = self.proc.returncode if self.proc else -1
-                tail = "\n".join(self._stderr_tail)
-                raise RuntimeError(
-                    f"llama-server exited during startup (code {code})."
-                    + (f"\n{tail}" if tail else "")
-                )
-            try:
-                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
-                    if resp.status == 200:
-                        return
-            except (urllib.error.URLError, OSError):
-                pass
-            time.sleep(0.1)
-        self.close()
-        tail = "\n".join(self._stderr_tail)
-        raise RuntimeError(
-            f"llama-server did not become ready within {self.startup_timeout:.0f} s."
-            + (f"\n{tail}" if tail else "")
+    def _engine(self, where: list[str]) -> engine.LlamaServer:
+        assert self.binary is not None
+        args = ["-m", str(self.model_file), "-np", "1", *where]
+        if self.mmproj_file:
+            args += ["--mmproj", str(self.mmproj_file)]
+        return engine.LlamaServer(
+            self.binary, args, what=self.spec.name.split(" (")[0],
+            startup_timeout=self.startup_timeout, port=self._port,
         )
 
     def ensure_running(self) -> None:
-        if self.proc is None or self.proc.poll() is not None:
-            self.close()
-            self.port = _free_port()
+        if self._server is None:
             self.start()
+        elif not self._server.alive():
+            self._server.restart()
+
+    def _transcribe_chunk(self, wav_bytes: bytes, lang: str, clean: bool, context_prompt: str,
+                          max_tokens: int, timeout: float) -> tuple[str, str]:
+        assert self._server is not None
+        return transcribe_wav_via_server(
+            self._server.base_url,
+            wav_bytes,
+            family=self.spec.family,
+            language=lang,
+            clean=clean and self.spec.supports_clean,
+            context_prompt=context_prompt if self.spec.supports_context_prompt else "",
+            max_tokens=max_tokens,
+            timeout=timeout,
+            api_key=self._server.api_key,
+        )
 
     def transcribe_pcm(
         self,
@@ -350,31 +321,13 @@ class ASRServer:
         for chunk in chunks:
             wav_bytes = pcm_to_wav_bytes(chunk)
             try:
-                text, detected = transcribe_wav_via_server(
-                    self.base_url,
-                    wav_bytes,
-                    family=self.spec.family,
-                    language=lang,
-                    clean=clean and self.spec.supports_clean,
-                    context_prompt=context_prompt if self.spec.supports_context_prompt else "",
-                    max_tokens=max_tokens,
-                    timeout=timeout,
-                )
+                text, detected = self._transcribe_chunk(wav_bytes, lang, clean, context_prompt, max_tokens, timeout)
             except (urllib.error.URLError, OSError):
-                if self.proc is not None and self.proc.poll() is not None:
-                    self.ensure_running()
-                    text, detected = transcribe_wav_via_server(
-                        self.base_url,
-                        wav_bytes,
-                        family=self.spec.family,
-                        language=lang,
-                        clean=clean and self.spec.supports_clean,
-                        context_prompt=context_prompt if self.spec.supports_context_prompt else "",
-                        max_tokens=max_tokens,
-                        timeout=timeout,
-                    )
-                else:
+                # The engine went away mid-meeting (a driver hiccup, memory): start it again, once.
+                if self._server is not None and self._server.alive():
                     raise
+                self.ensure_running()
+                text, detected = self._transcribe_chunk(wav_bytes, lang, clean, context_prompt, max_tokens, timeout)
             if text:
                 texts.append(text)
             if detected:
@@ -382,22 +335,9 @@ class ASRServer:
         return " ".join(texts), last_lang
 
     def close(self) -> None:
-        proc = self.proc
-        self.proc = None
-        if proc is None:
-            return
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except OSError:
-                    pass
-            except OSError:
-                pass
+        self._closed = True
+        if self._server is not None:
+            self._server.close()
 
     def __enter__(self) -> ASRServer:
         return self.start()

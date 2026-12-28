@@ -3,51 +3,89 @@ from __future__ import annotations
 
 import http.server
 import json
-import mimetypes
 import os
 import queue
 import re
 import secrets
+import shutil
 import socket
+import socketserver
+import sys
 import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from . import capture, catalog, downloader, hardware, llm, paths, session
+from . import __version__, capture, catalog, downloader, hardware, llm, paths, session
 
 MAX_JSON_BYTES = 1_000_000
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024   # 2 GiB audio/video drop limit
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # a long video call is several gigabytes
 ALLOWED_EXTS = {".wav", ".mp3", ".m4a", ".mp4", ".mkv", ".mov", ".ogg", ".opus", ".flac", ".webm", ".aac", ".wma"}
+# Said here and not asked of the system: Windows keeps its own list, and one that calls a script
+# "text/plain" leaves the page blank.
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+}
+BUSY_RECORDING = "Wait until the recording has finished: this needs the memory the speech model is using."
+STILL_WRITING = "This meeting is still being written down. Stop it, or wait until it has finished, then try again."
+QUIT_PATIENCE = 60.0        # seconds that quitting waits for a transcript that makes no progress
+QUIT_LONGEST = 600.0        # and at most, however slow the computer is
 
 
 class EventBus:
-    """Broadcasts lightweight state ticks to all connected SSE browser tabs."""
+    """Sends what changed to every open browser tab.
+
+    An event is a name and a small piece of JSON. "update" means "ask for everything again"; the
+    others ("download", "live", "levels") carry their news with them, so that a progress bar or a
+    new line costs no second request.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._clients: list[queue.Queue[str | None]] = []
+        self._clients: list[queue.Queue[tuple[str, str] | None]] = []
 
-    def subscribe(self) -> queue.Queue[str | None]:
-        q: queue.Queue[str | None] = queue.Queue(maxsize=32)
+    def subscribe(self) -> queue.Queue[tuple[str, str] | None]:
+        q: queue.Queue[tuple[str, str] | None] = queue.Queue(maxsize=256)
         with self._lock:
             self._clients.append(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[str | None]) -> None:
+    def unsubscribe(self, q: queue.Queue[tuple[str, str] | None]) -> None:
         with self._lock:
             if q in self._clients:
                 self._clients.remove(q)
 
-    def publish(self, event: str = "update") -> None:
+    def publish(self, event: str = "update", data: Any = None) -> None:
+        item = (event, "1" if data is None else json.dumps(data, ensure_ascii=False))
         with self._lock:
             targets = list(self._clients)
         for q in targets:
             try:
-                q.put_nowait(event)
+                q.put_nowait(item)
             except queue.Full:
-                pass
+                # A tab that reads this slowly has lost its place: forget what it missed and have
+                # it ask for everything, so that it never sits on a stale "recording".
+                try:
+                    while True:
+                        q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(("update", "1"))
+                except queue.Full:
+                    pass
 
     def close_all(self) -> None:
         with self._lock:
@@ -67,17 +105,30 @@ class AppState:
         self.root = root
         self.asr_server_factory = asr_server_factory
         self.bus = EventBus()
-        self.downloads = downloader.DownloadManager(root=root, on_change=self._ping)
+        self.downloads = downloader.DownloadManager(
+            root=root, on_change=self._ping, on_progress=lambda snap: self.bus.publish("download", snap))
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self.current_session: session.MeetingSession | None = None
         self._job_lock = threading.Lock()
         self.busy_job = ""
+        self.on_quit: Callable[[], None] | None = None      # the launcher's; None when nothing can quit the app
         self._devices_cache: dict[str, Any] = {"at": 0.0, "data": {"mics": [], "speakers": [], "note": ""}}
         self._hw_base: dict[str, Any] | None = None
         self._metrics_cache: dict[str, Any] = {"at": 0.0, "disk_at": 0.0, "models_bytes": 0, "disk_free_bytes": 0, "data": None}
+        self._clear_old_uploads()
+
+    def _clear_old_uploads(self) -> None:
+        """Recordings that a crash left behind in the drop folder; each is a copy of a file the user still has."""
+        try:
+            for entry in os.scandir(paths.uploads_dir(self.root)):
+                if entry.is_file() and time.time() - entry.stat().st_mtime > 3600:
+                    os.unlink(entry.path)
+        except OSError:
+            pass
 
     def _hardware(self) -> dict[str, Any]:
-        # Cache slow GPU/RAM probes (nvidia-smi) so SSE ticks never re-spawn nvidia-smi 4x/sec.
+        # The card and the memory are asked for once (nvidia-smi is slow); what an install changes, every time.
         if self._hw_base is None:
             self._hw_base = hardware.detect_hardware(self.root)
         hw = dict(self._hw_base)
@@ -85,10 +136,15 @@ class AppState:
         ffmpeg_path = paths.find_ffmpeg(self.root)
         hw["llama_server"] = str(llama_path) if llama_path else ""
         hw["ffmpeg"] = str(ffmpeg_path) if ffmpeg_path else ""
+        hw["diarize_runtime"] = hardware.detect_diarize_runtime(self.root)
         return hw
 
     def _ping(self) -> None:
         self.bus.publish("update")
+
+    def set_busy(self, label: str) -> None:
+        self.busy_job = label
+        self._ping()
 
     def devices(self, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -149,8 +205,10 @@ class AppState:
         with self._lock:
             live = self.current_session.snapshot(since=0) if self.current_session else None
         return {
+            "version": __version__,
             "hardware": hw,
             "catalog": catalog.catalog_status(hw, self.root),
+            "quick_setup": catalog.quick_setup_plan(hw, self.root),
             "settings": paths.load_settings(self.root),
             "devices": self.devices(),
             "download": self.downloads.snapshot(),
@@ -159,11 +217,38 @@ class AppState:
             "voices": self.saved_voices(),
             "notes_prompt": llm.get_notes_prompt(self.root),
             "busy": self.busy_job,
+            "can_quit": self.on_quit is not None,
         }
 
     def is_running(self) -> bool:
         with self._lock:
             return bool(self.current_session and self.current_session.running())
+
+    def running_model(self) -> str:
+        with self._lock:
+            sess = self.current_session
+        return sess.asr_model if sess and sess.running() else ""
+
+    def refuse_while_written(self, path: Path) -> None:
+        """The session writes its whole transcript anew with every line, so a change made meanwhile would be lost."""
+        with self._lock:
+            sess = self.current_session
+        writing = sess.transcript_path if sess and sess.running() else None
+        # By name: the folder may be reached through a link, and the two paths then differ.
+        if writing is not None and writing.name.casefold() == path.name.casefold():
+            raise RuntimeError(STILL_WRITING)
+
+    def _require_ready(self, asr_model: str) -> None:
+        """Say what is missing in words that point at Setup, before anything is loaded."""
+        name = catalog.MODEL_BY_ID[asr_model].name
+        if self.downloads.busy_with("runtime:llama-server"):
+            raise RuntimeError("The engine is still being installed. Wait until Setup has finished.")
+        if not paths.find_llama_server(self.root):
+            raise RuntimeError("The engine is not installed yet. Open Setup and press Install.")
+        if self.downloads.busy_with(f"model:{asr_model}"):
+            raise RuntimeError(f"{name} is still downloading. Wait until Setup has finished.")
+        if not catalog.installed_files(asr_model, self.root):
+            raise RuntimeError(f"{name} is not downloaded yet. Open Setup to add it, or choose another speech model.")
 
     def start_session(
         self,
@@ -173,62 +258,75 @@ class AppState:
         display_name: str = "",
         delete_file_after: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            if self.current_session and self.current_session.running():
-                raise RuntimeError("A transcription session is already running. Stop it first.")
+        # One at a time, start to finish: two presses of Start must not both find "nothing is running".
+        with self._start_lock:
+            if self.is_running():
+                raise RuntimeError("A recording is already running. Stop it first.")
+            if self.busy_job:
+                raise RuntimeError(f"{self.busy_job.rstrip('…')} is still in progress. Wait until that has finished.")
 
-        settings = paths.load_settings(self.root)
-        asr_model = str(body.get("asr_model") or settings["asr_model"])
-        if asr_model not in catalog.MODEL_BY_ID or catalog.MODEL_BY_ID[asr_model].kind != "asr":
-            raise ValueError(f"Unknown speech model: {asr_model}")
+            settings = paths.load_settings(self.root)
+            asr_model = str(body.get("asr_model") or settings["asr_model"])
+            if asr_model not in catalog.MODEL_BY_ID or catalog.MODEL_BY_ID[asr_model].kind != "asr":
+                raise ValueError(f"Unknown speech model: {asr_model}")
 
-        listen_mode = str(body.get("listen_mode") or settings["listen_mode"])
-        if listen_mode not in ("both", "speakers", "mic"):
-            raise ValueError("Invalid listen_mode (use both, speakers, or mic).")
+            listen_mode = str(body.get("listen_mode") or settings["listen_mode"])
+            if listen_mode not in paths.LISTEN_MODES:
+                raise ValueError("Invalid listen_mode (use both, speakers, or mic).")
 
-        clean_mode = bool(body.get("clean_mode", settings["clean_mode"]))
-        language = str(body.get("language", settings["language"]) or "").strip().lower()
-        context_prompt = str(body.get("context_prompt", settings["context_prompt"]) or "").strip()[:500]
-        enable_diarize = bool(body.get("diarize", settings["diarize"]))
-        keep_audio = bool(body.get("keep_audio", settings["keep_audio"]))
-        mic_device = str(body.get("mic_device", settings["mic_device"]) or "")
-        speaker_device = str(body.get("speaker_device", settings["speaker_device"]) or "")
-        my_name = str(body.get("my_name", settings["my_name"]) or "").strip()[:60]
+            clean_mode = bool(body.get("clean_mode", settings["clean_mode"]))
+            language = str(body.get("language", settings["language"]) or "").strip().lower()
+            context_prompt = str(body.get("context_prompt", settings["context_prompt"]) or "").strip()[:500]
+            enable_diarize = bool(body.get("diarize", settings["diarize"]))
+            keep_audio = bool(body.get("keep_audio", settings["keep_audio"]))
+            mic_device = str(body.get("mic_device", settings["mic_device"]) or "")
+            speaker_device = str(body.get("speaker_device", settings["speaker_device"]) or "")
+            my_name = str(body.get("my_name", settings["my_name"]) or "").strip()[:60]
 
-        paths.save_settings({
-            "asr_model": asr_model,
-            "listen_mode": listen_mode,
-            "clean_mode": clean_mode,
-            "language": language,
-            "context_prompt": context_prompt,
-            "diarize": enable_diarize,
-            "keep_audio": keep_audio,
-            "mic_device": mic_device,
-            "speaker_device": speaker_device,
-            "my_name": my_name,
-        }, self.root)
+            if self.asr_server_factory is None:
+                self._require_ready(asr_model)
 
-        sess = session.MeetingSession(
-            asr_model=asr_model,
-            listen_mode=listen_mode,
-            file_path=file_path,
-            display_name=display_name,
-            delete_file_after=delete_file_after,
-            clean_mode=clean_mode,
-            language=language,
-            context_prompt=context_prompt,
-            enable_diarize=enable_diarize,
-            keep_audio=keep_audio,
-            mic_device=mic_device,
-            speaker_device=speaker_device,
-            my_name=my_name,
-            root=self.root,
-            on_change=self._ping,
-            asr_server_factory=self.asr_server_factory,
-        )
-        with self._lock:
-            self.current_session = sess
-        sess.start()
+            remembered: dict[str, Any] = {
+                "asr_model": asr_model,
+                "clean_mode": clean_mode,
+                "language": language,
+                "context_prompt": context_prompt,
+                "diarize": enable_diarize,
+                "keep_audio": keep_audio,
+            }
+            if enable_diarize and not catalog.speaker_labels_ready(self.root):
+                enable_diarize = False      # not set up: record without names, and without a warning each time
+            if file_path is None:           # a dropped recording says nothing about how meetings are heard
+                remembered.update(listen_mode=listen_mode, mic_device=mic_device,
+                                  speaker_device=speaker_device, my_name=my_name)
+            try:
+                paths.save_settings(remembered, self.root)
+            except RuntimeError:
+                pass                    # the meeting matters more than remembering how it was set up
+
+            sess = session.MeetingSession(
+                asr_model=asr_model,
+                listen_mode=listen_mode,
+                file_path=file_path,
+                display_name=display_name,
+                delete_file_after=delete_file_after,
+                clean_mode=clean_mode,
+                language=language,
+                context_prompt=context_prompt,
+                enable_diarize=enable_diarize,
+                keep_audio=keep_audio,
+                mic_device=mic_device,
+                speaker_device=speaker_device,
+                my_name=my_name,
+                root=self.root,
+                on_change=self._ping,
+                on_live=lambda delta: self.bus.publish("live", delta),
+                on_levels=lambda levels: self.bus.publish("levels", levels),
+                asr_server_factory=self.asr_server_factory,
+            )
+            with self._lock:
+                self.current_session = sess
+            sess.start()
         self._ping()
         return sess.snapshot()
 
@@ -240,16 +338,42 @@ class AppState:
         sess.stop()
         return sess.snapshot()
 
+    def run_job(self, label: str, fn: Callable[[], Any]) -> Any:
+        """One summary, set of notes or voice saving at a time, and none beside a recording."""
+        if self.is_running():
+            raise RuntimeError(BUSY_RECORDING)
+        if not self._job_lock.acquire(blocking=False):
+            raise RuntimeError(f"{self.busy_job.rstrip('…') or 'Another job'} is still in progress. Wait until that has finished.")
+        try:
+            self.set_busy(label)
+            return fn()
+        finally:
+            self.busy_job = ""
+            self._job_lock.release()
+            self._ping()
+
     def shutdown(self) -> None:
         self.downloads.cancel()
         with self._lock:
             sess = self.current_session
         if sess and sess.running():
             sess.stop()
-            deadline = time.monotonic() + 15.0
-            while sess.running() and time.monotonic() < deadline:
-                time.sleep(0.15)
+            self._wait_until_written(sess)
         self.bus.close_all()
+
+    @staticmethod
+    def _wait_until_written(sess: session.MeetingSession) -> None:
+        """What was heard is still written down before the app ends, for as long as that gets anywhere."""
+        step = 0.1
+        waited = stuck = 0.0            # counted in steps and not by the clock, which may run on while the computer sleeps
+        left = sess.work_left()
+        while sess.running() and stuck < QUIT_PATIENCE and waited < QUIT_LONGEST:
+            time.sleep(step)
+            waited += step
+            stuck += step
+            now_left = sess.work_left()
+            if now_left != left:
+                left, stuck = now_left, 0.0
 
 
 def _is_loopback_host(host: str, port: int) -> bool:
@@ -283,20 +407,29 @@ def create_server(
             origin = self.headers.get("Origin", "")
             port_num = self._port()
             if not _is_loopback_host(host, port_num):
-                self._send_json(403, {"error": "Refused: open Voice Transcriber on 127.0.0.1."})
+                self._refuse(403, "Refused: open Voice Transcriber on 127.0.0.1.")
                 return False
             if origin:
-                parsed = urllib.parse.urlsplit(origin)
-                if parsed.hostname not in ("127.0.0.1", "localhost", "::1") or parsed.port not in (port_num, 5173):
-                    self._send_json(403, {"error": "Cross-origin requests are not allowed."})
+                try:
+                    parsed = urllib.parse.urlsplit(origin)
+                    known = parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port in (port_num, 5173)
+                except ValueError:      # a port that is no number
+                    known = False
+                if not known:
+                    self._refuse(403, "Cross-origin requests are not allowed.")
                     return False
             return True
 
         def _require_csrf(self) -> bool:
             if self.headers.get("X-VT") != "1":
-                self._send_json(403, {"error": "Missing X-VT header."})
+                self._refuse(403, "Missing X-VT header.")
                 return False
             return True
+
+        def _refuse(self, code: int, message: str) -> None:
+            """An answer given without reading what was sent: the connection cannot be used again."""
+            self.close_connection = True
+            self._send_json(code, {"error": message})
 
         def _send_bytes(
             self,
@@ -308,9 +441,12 @@ def create_server(
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            # Nothing is kept by the browser: the page's files keep their names from one version to the next.
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -324,6 +460,7 @@ def create_server(
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             if length > MAX_JSON_BYTES:
+                self.close_connection = True
                 raise ValueError("Request body is too large.")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             parsed = json.loads(raw.decode("utf-8"))
@@ -332,12 +469,22 @@ def create_server(
             return parsed
 
         def _serve_static(self, req_path: str) -> None:
-            rel = req_path.lstrip("/") or "index.html"
+            rel = urllib.parse.unquote(req_path).lstrip("/") or "index.html"
+            if any(sign in rel for sign in "\\:\0"):
+                # Before the disk is touched: to Windows a path like \\server\share is another computer,
+                # and only looking at it sends that computer the user's login.
+                self._send_json(404, {"error": "Not found."})
+                return
             candidate = (static_root / rel).resolve()
             if candidate != static_root and static_root not in candidate.parents:
                 self._send_json(404, {"error": "Not found."})
                 return
             if not candidate.is_file():
+                if rel.startswith("assets/"):
+                    # A tab from before an update asks for a script that is gone: the page in its
+                    # place would be kept by the browser as that script.
+                    self._send_json(404, {"error": "Not found."})
+                    return
                 candidate = static_root / "index.html"
             if not candidate.is_file():
                 fallback = (
@@ -347,20 +494,21 @@ def create_server(
                 )
                 self._send_bytes(200, fallback, "text/html; charset=utf-8")
                 return
-            ctype, _ = mimetypes.guess_type(str(candidate))
             headers = {}
             if candidate.name == "index.html":
                 headers["Content-Security-Policy"] = (
                     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                     "img-src 'self' data:; connect-src 'self'"
                 )
-            self._send_bytes(200, candidate.read_bytes(), ctype or "application/octet-stream", headers)
+            ctype = CONTENT_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+            self._send_bytes(200, candidate.read_bytes(), ctype, headers)
 
         def _serve_sse(self) -> None:
+            self.close_connection = True        # a stream has no length: nothing can follow it
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             q = state.bus.subscribe()
             try:
@@ -375,7 +523,8 @@ def create_server(
                         continue
                     if item is None:
                         break
-                    self.wfile.write(f"event: {item}\ndata: 1\n\n".encode("utf-8"))
+                    event, data = item
+                    self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -388,7 +537,10 @@ def create_server(
             url = urllib.parse.urlsplit(self.path)
             qs = urllib.parse.parse_qs(url.query)
             try:
-                if url.path == "/api/state":
+                if url.path == "/api/ping":
+                    # How a second start of the app finds the first. It tells nothing that the page does not.
+                    self._send_json(200, {"app": "voice-transcriber", "version": __version__})
+                elif url.path == "/api/state":
                     if not self._require_csrf():
                         return
                     self._send_json(200, state.snapshot())
@@ -423,11 +575,13 @@ def create_server(
                         parsed = session.read_transcript(p)
                         lines = [f"[{ln['time']}] {ln['who']}: {ln['text']}" for ln in parsed["lines"]]
                         out = f"{parsed['title']}\n\n" + "\n".join(lines) + "\n"
+                        for heading, text in parsed["sections"].items():
+                            out += f"\n{heading}\n{'-' * len(heading)}\n{text}\n"
                         dl_name = f"{p.stem}.txt"
                     else:
                         out = p.read_text(encoding="utf-8", errors="replace")
                         dl_name = p.name
-                    safe_dl = re.sub(r'["\r\n\\]', "_", dl_name)
+                    safe_dl = re.sub(r'["\r\n\\]', "_", dl_name).encode("ascii", "replace").decode("ascii")
                     self._send_bytes(
                         200,
                         out.encode("utf-8"),
@@ -436,24 +590,98 @@ def create_server(
                     )
                 elif url.path == "/api/events":
                     self._serve_sse()
+                elif url.path.startswith("/api/"):
+                    self._send_json(404, {"error": "Unknown endpoint."})
                 else:
                     self._serve_static(url.path)
             except (ValueError, FileNotFoundError) as err:
                 self._send_json(404, {"error": str(err)})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except Exception as err:
                 self._send_json(500, {"error": str(err)})
 
-        def _run_serialized_job(self, label: str, fn: Any) -> Any:
-            if not state._job_lock.acquire(blocking=False):
-                raise RuntimeError(f"Busy: {state.busy_job}. Wait a moment and try again.")
+        def _discard_body(self) -> None:
+            """Take in the rest of a request that is refused, so that the page can read why."""
             try:
-                state.busy_job = label
-                state._ping()
-                return fn()
-            finally:
-                state.busy_job = ""
-                state._job_lock.release()
-                state._ping()
+                remaining = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                remaining = -1
+            if remaining < 0 or remaining > 2 * MAX_UPLOAD_BYTES:
+                self.close_connection = True
+                return
+            while remaining > 0:
+                chunk = self.rfile.read(min(1 << 20, remaining))
+                if not chunk:
+                    self.close_connection = True
+                    return
+                remaining -= len(chunk)
+
+        def _take_upload(self, qs: dict[str, list[str]]) -> None:
+            """A recording dropped on the page: keep a copy, then transcribe it like a meeting."""
+            try:
+                if state.is_running():
+                    raise RuntimeError("A recording is already running. Stop it first.")
+                raw_name = urllib.parse.unquote(self.headers.get("X-VT-Filename") or "recording.wav")
+                base = Path(raw_name.replace("\\", "/")).name or "recording"
+                ext = Path(base).suffix.lower()
+                if ext not in ALLOWED_EXTS:
+                    raise ValueError(f"{ext or 'This kind of file'} is not a recording Voice Transcriber can read. "
+                                     "Drop an audio or video file (MP3, WAV, M4A, MP4, MKV, MOV…).")
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0:
+                    raise ValueError("That file is empty.")
+                if length > MAX_UPLOAD_BYTES:
+                    raise ValueError("That file is larger than 8 GB. Cut it into parts first.")
+                if not paths.find_ffmpeg(state.root):
+                    raise RuntimeError("Reading a recording needs FFmpeg, which is not installed yet. Add it under Setup.")
+                folder = paths.uploads_dir(state.root)
+                if shutil.disk_usage(folder).free < length + 200 * 1024 * 1024:
+                    raise RuntimeError("There is not enough free disk space to take in this recording.")
+            except Exception:
+                self._discard_body()
+                raise
+
+            safe_base = session.fit_bytes(re.sub(r"[^\w.-]+", "_", base)[-100:], 200, keep_end=True)
+            dest = folder / f"{int(time.time())}-{secrets.token_hex(6)}-{safe_base}"
+            remaining = length
+            try:
+                with open(dest, "wb") as out:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1 << 20, remaining))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                if remaining > 0:           # the tab was closed or the file moved while it was sent
+                    self.close_connection = True
+                    raise ValueError("The recording did not arrive completely. Try once more.")
+                opts = {
+                    "asr_model": qs.get("asr_model", [""])[0],
+                    "clean_mode": qs.get("clean_mode", ["0"])[0] in ("1", "true"),
+                    "language": qs.get("language", [""])[0],
+                    "context_prompt": qs.get("context_prompt", [""])[0],
+                    "diarize": qs.get("diarize", ["1"])[0] not in ("0", "false"),
+                    "keep_audio": qs.get("keep_audio", ["0"])[0] in ("1", "true"),
+                }
+                started = state.start_session(opts, file_path=dest, display_name=base, delete_file_after=True)
+            except BaseException:
+                try:
+                    dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            self._send_json(200, started)
+
+        def _write_section(self, body: dict[str, Any], label: str, heading: str, prompt: str) -> None:
+            fname = str(body.get("file") or "")
+            session.safe_transcript_path(fname, state.root)
+            model_id = str(body.get("llm_model") or paths.load_settings(state.root)["llm_model"])
+            text = state.run_job(
+                label,
+                lambda: session.add_llm_section(fname, heading, prompt, model_id, root=state.root, on_status=state.set_busy),
+            )
+            self._send_json(200, {"text": text})
 
         def do_POST(self) -> None:
             if not self._check_origin() or not self._require_csrf():
@@ -462,42 +690,7 @@ def create_server(
             qs = urllib.parse.parse_qs(url.query)
             try:
                 if url.path == "/api/session/upload":
-                    if state.is_running():
-                        raise RuntimeError("A transcription session is already running. Stop it first.")
-                    raw_name = urllib.parse.unquote(self.headers.get("X-VT-Filename") or "recording.wav")
-                    base = Path(raw_name).name
-                    ext = Path(base).suffix.lower()
-                    if ext not in ALLOWED_EXTS:
-                        raise ValueError(f"Unsupported file type {ext or '(none)'}. Drop an audio or video file.")
-                    length = int(self.headers.get("Content-Length") or "0")
-                    if length <= 0 or length > MAX_UPLOAD_BYTES:
-                        raise ValueError("Uploaded file is empty or exceeds the 2 GB limit.")
-                    safe_base = re.sub(r"[^\w.-]+", "_", base)[:100]
-                    dest = paths.uploads_dir(state.root) / f"{int(time.time())}-{secrets.token_hex(6)}-{safe_base}"
-                    remaining = length
-                    with open(dest, "wb") as out:
-                        while remaining > 0:
-                            chunk = self.rfile.read(min(256 * 1024, remaining))
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            remaining -= len(chunk)
-                    opts = {
-                        "asr_model": qs.get("asr_model", [""])[0],
-                        "clean_mode": qs.get("clean_mode", ["0"])[0] in ("1", "true"),
-                        "language": qs.get("language", [""])[0],
-                        "context_prompt": qs.get("context_prompt", [""])[0],
-                        "diarize": qs.get("diarize", ["1"])[0] not in ("0", "false"),
-                        "keep_audio": qs.get("keep_audio", ["0"])[0] in ("1", "true"),
-                    }
-                    try:
-                        self._send_json(
-                            200,
-                            state.start_session(opts, file_path=dest, display_name=base, delete_file_after=True),
-                        )
-                    except Exception:
-                        dest.unlink(missing_ok=True)
-                        raise
+                    self._take_upload(qs)
                     return
 
                 body = self._read_json()
@@ -515,29 +708,23 @@ def create_server(
                     mapping = body.get("names") or {}
                     if not isinstance(mapping, dict):
                         raise ValueError("names must be an object.")
+                    state.refuse_while_written(session.safe_transcript_path(fname, state.root))
                     changed = session.rename_speakers(fname, mapping, state.root)
                     state._ping()
                     self._send_json(200, {"changed": changed})
+                elif url.path == "/api/meeting/title":
+                    fname = str(body.get("file") or "")
+                    state.refuse_while_written(session.safe_transcript_path(fname, state.root))
+                    title = session.rename_title(fname, str(body.get("title") or ""), state.root)
+                    state._ping()
+                    self._send_json(200, {"title": title})
                 elif url.path == "/api/meeting/summarize":
-                    fname = str(body.get("file") or "")
-                    model_id = str(body.get("llm_model") or paths.load_settings(state.root)["llm_model"])
-                    text = self._run_serialized_job(
-                        "Writing summary…",
-                        lambda: session.add_llm_section(fname, "Summary", llm.SUMMARY_PROMPT, model_id, root=state.root),
-                    )
-                    self._send_json(200, {"text": text})
+                    self._write_section(body, "Writing summary…", "Summary", llm.SUMMARY_PROMPT)
                 elif url.path == "/api/meeting/notes":
-                    fname = str(body.get("file") or "")
-                    model_id = str(body.get("llm_model") or paths.load_settings(state.root)["llm_model"])
-                    prompt = llm.get_notes_prompt(state.root)
-                    text = self._run_serialized_job(
-                        "Writing standup notes…",
-                        lambda: session.add_llm_section(fname, "Status notes", prompt, model_id, root=state.root),
-                    )
-                    self._send_json(200, {"text": text})
+                    self._write_section(body, "Writing notes…", "Status notes", llm.get_notes_prompt(state.root))
                 elif url.path == "/api/meeting/save-voices":
                     fname = str(body.get("file") or "")
-                    msgs = self._run_serialized_job(
+                    msgs = state.run_job(
                         "Saving speaker voices…",
                         lambda: session.save_voices_from_transcript(fname, root=state.root),
                     )
@@ -545,6 +732,7 @@ def create_server(
                 elif url.path == "/api/meeting/delete":
                     fname = str(body.get("file") or "")
                     p = session.safe_transcript_path(fname, state.root)
+                    state.refuse_while_written(p)
                     clip_pat = re.compile(re.escape(p.stem) + r"-\d{6}-.+-\d+\.wav")
                     p.unlink()
                     for entry in os.scandir(p.parent):
@@ -552,14 +740,27 @@ def create_server(
                             Path(entry.path).unlink(missing_ok=True)
                     state._ping()
                     self._send_json(200, {"deleted": fname})
+                elif url.path == "/api/setup/quick":
+                    include = body.get("include") or []
+                    if not isinstance(include, list):
+                        raise ValueError("include must be a list.")
+                    self._send_json(200, state.downloads.start_quick_setup([str(item) for item in include]))
                 elif url.path == "/api/models/download":
                     self._send_json(200, state.downloads.start_model(str(body.get("model_id") or "")))
                 elif url.path == "/api/models/delete":
-                    state.downloads.delete_model(str(body.get("model_id") or ""))
+                    model_id = str(body.get("model_id") or "")
+                    spec = catalog.MODEL_BY_ID.get(model_id)
+                    if state.is_running() and spec and (model_id == state.running_model() or spec.kind == "diarize"):
+                        raise RuntimeError("This is in use by the recording that is running. Stop it first.")
+                    if state.busy_job:
+                        raise RuntimeError(f"{state.busy_job.rstrip('…')} is still in progress. Wait until that has finished.")
+                    state.downloads.delete_model(model_id)
                     self._send_json(200, {"ok": True})
                 elif url.path == "/api/runtime/install":
                     which = str(body.get("runtime") or "")
                     if which == "llama-server":
+                        if state.is_running() or state.busy_job:
+                            raise RuntimeError("The engine is in use right now. Update it when nothing is being transcribed or written.")
                         self._send_json(200, state.downloads.start_llama_server())
                     elif which == "ffmpeg":
                         self._send_json(200, state.downloads.start_ffmpeg())
@@ -589,27 +790,55 @@ def create_server(
                     folder = paths.models_dir(state.root) if which == "models" else paths.meetings_dir(state.root)
                     ok = paths.open_in_file_manager(folder)
                     self._send_json(200, {"opened": ok, "path": str(folder)})
+                elif url.path == "/api/quit":
+                    if state.on_quit is None:
+                        raise RuntimeError("This copy is run from a terminal: stop it there with Ctrl+C.")
+                    # "finishing": a transcript is still being written, and the app ends when that is done.
+                    self._send_json(200, {"ok": True, "finishing": state.is_running()})
+                    threading.Thread(target=state.on_quit, daemon=True).start()
                 else:
                     self._send_json(404, {"error": "Unknown endpoint."})
             except (ValueError, FileNotFoundError) as err:
                 self._send_json(400, {"error": str(err)})
             except RuntimeError as err:
                 self._send_json(409, {"error": str(err)})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except Exception as err:
-                self._send_json(500, {"error": str(err)})
+                self._send_json(500, {"error": str(err) or err.__class__.__name__})
 
     class _HTTPServer(http.server.ThreadingHTTPServer):
-        allow_reuse_address = True
+        # On Windows "reuse" means a second program may take a port that is in use, and both then
+        # answer on it by turns. Elsewhere it only spares the wait after a restart.
+        allow_reuse_address = sys.platform != "win32"
         daemon_threads = True
+        request_queue_size = 32
+
+        def server_bind(self) -> None:
+            # Python's own version also asks the network for this computer's full name, which the
+            # app has no use for and which takes seconds on some networks: the app would open late.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            # A tab that closes in the middle of an answer is no news.
+            if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+                super().handle_error(request, client_address)
 
     srv = _HTTPServer(("127.0.0.1", port), Handler)
     return srv, state
 
 
 def pick_port(preferred: int = 9965) -> int:
+    """The usual port when it is free, else any free one."""
     for candidate in (preferred, 0):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                if sys.platform != "win32":
+                    # As the server itself binds. Without it the port counts as taken for a minute
+                    # after the app was closed, and a restart would move to another address, away
+                    # from the tab that is still open.
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("127.0.0.1", candidate))
                 return int(s.getsockname()[1])
         except OSError:

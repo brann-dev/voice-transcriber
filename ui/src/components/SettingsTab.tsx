@@ -1,92 +1,106 @@
 import { useState } from 'react'
 import { api } from '../api'
+import { errorText } from '../hooks'
+import { isRunning } from '../logic'
 import type { AppStateSnapshot } from '../types'
+import { ErrorBanner } from './common'
 
 interface Props {
   state: AppStateSnapshot
   onRefresh: () => Promise<void>
+  onQuit: () => Promise<void>
 }
 
-export function SettingsTab({ state, onRefresh }: Props) {
+export function SettingsTab({ state, onRefresh, onQuit }: Props) {
   const [myName, setMyName] = useState(state.settings.my_name)
   const [notesPrompt, setNotesPrompt] = useState(state.notes_prompt)
-  const [saved, setSaved] = useState('')
+  const [saved, setSaved] = useState(false)
+  const [quitting, setQuitting] = useState(false)
   const [err, setErr] = useState('')
 
-  async function save() {
+  async function attempt(fn: () => Promise<void>, fallback: string) {
     setErr('')
-    setSaved('')
+    setSaved(false)
     try {
+      await fn()
+    } catch (e) {
+      setErr(errorText(e, fallback))
+    }
+  }
+
+  const save = () =>
+    attempt(async () => {
       const res = await api.saveSettings({ my_name: myName.trim(), notes_prompt: notesPrompt })
       setMyName(res.settings.my_name)
       setNotesPrompt(res.notes_prompt)
       await onRefresh()
-      setSaved('Settings saved.')
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not save settings.')
-    }
-  }
+      setSaved(true)
+    }, 'The settings could not be saved.')
 
-  async function removeVoice(name: string) {
-    if (!window.confirm(`Forget saved voice "${name}"?`)) return
-    setErr('')
-    try {
+  const removeVoice = (name: string) =>
+    attempt(async () => {
+      if (!window.confirm(`Forget the voice of “${name}”?`)) return
       await api.deleteVoice(name)
       await onRefresh()
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not delete voice.')
-    }
-  }
+    }, 'The voice could not be removed.')
+
+  const openFolder = (which: 'meetings' | 'models') =>
+    attempt(async () => {
+      const res = await api.openFolder(which)
+      if (!res.opened) throw new Error(`The folder could not be opened. It is here: ${res.path}`)
+    }, 'The folder could not be opened.')
+
+  const quit = () =>
+    attempt(async () => {
+      if (isRunning(state.live) && !window.confirm('A recording is running. Quitting stops it and saves what was said so far. Quit now?')) return
+      setQuitting(true)
+      try {
+        await onQuit()
+      } finally {
+        setQuitting(false)
+      }
+    }, 'Voice Transcriber could not be closed.')
 
   return (
     <>
-      {err ? <div className="banner error">{err}</div> : null}
-      {saved ? <div className="banner ok">{saved}</div> : null}
+      <ErrorBanner text={err} onDismiss={() => setErr('')} />
 
       <div className="card">
-        <h2>General &amp; Notes Template</h2>
+        <h2>Your name and status notes</h2>
         <div className="field">
-          <label htmlFor="settings-name">Your name in transcripts (blank = &ldquo;Me&rdquo;)</label>
-          <input
-            id="settings-name"
-            type="text"
-            placeholder="Me"
-            value={myName}
-            onChange={(e) => setMyName(e.target.value)}
-          />
+          <label htmlFor="settings-name">Your name in transcripts (empty: &ldquo;Me&rdquo;)</label>
+          <input id="settings-name" type="text" placeholder="Me" value={myName} onChange={(e) => setMyName(e.target.value)} />
         </div>
         <div className="field">
-          <label htmlFor="notes-prompt">Standup notes prompt / format (clear and save to restore default)</label>
-          <textarea
-            id="notes-prompt"
-            rows={10}
-            value={notesPrompt}
-            onChange={(e) => setNotesPrompt(e.target.value)}
-          />
+          <label htmlFor="notes-prompt">How status notes should be written (empty it and save to get the original back)</label>
+          <textarea id="notes-prompt" rows={10} value={notesPrompt} onChange={(e) => setNotesPrompt(e.target.value)} />
         </div>
-        <button className="btn primary" onClick={save}>
-          Save Settings
-        </button>
+        <div className="row">
+          <button type="button" className="btn primary" onClick={() => void save()}>
+            Save settings
+          </button>
+          {saved ? (
+            <span className="done-note" role="status">
+              ✓ Saved
+            </span>
+          ) : null}
+        </div>
       </div>
 
       <div className="card">
-        <h2>Saved Teammate Voices ({state.voices.length} / 8)</h2>
-        <p className="hint">
-          Saved voices let the speaker model recognize teammates automatically in future meetings.
-        </p>
+        <h2>Remembered voices ({state.voices.length} of 8)</h2>
+        <p className="hint">People whose voice is remembered are recognized automatically in your next meetings.</p>
         {state.voices.length === 0 ? (
-          <p className="hint">No saved voices yet. Enable &ldquo;Keep audio clips&rdquo; on a meeting, rename speakers, and click &ldquo;Save Named Voices&rdquo;.</p>
+          <p className="hint">
+            None yet. Record a meeting with &ldquo;Keep the audio clips&rdquo; ticked, name the speakers in its transcript, then press
+            &ldquo;Remember these voices&rdquo;.
+          </p>
         ) : (
           <div className="chips">
             {state.voices.map((v) => (
-              <span key={v} className="chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span key={v} className="chip with-x">
                 {v}
-                <button
-                  type="button"
-                  onClick={() => void removeVoice(v)}
-                  style={{ border: 0, background: 'transparent', cursor: 'pointer', color: 'inherit', fontWeight: 700 }}
-                  aria-label={`Remove ${v}`}
-                >
+                <button type="button" className="chip-x" onClick={() => void removeVoice(v)} aria-label={`Forget ${v}`}>
                   ×
                 </button>
               </span>
@@ -96,17 +110,34 @@ export function SettingsTab({ state, onRefresh }: Props) {
       </div>
 
       <div className="card">
-        <h2>Local Data Folders</h2>
-        <p className="hint">All recordings, transcripts, and downloaded models stay on your computer in: <code>{state.hardware.data_dir}</code></p>
-        <div className="row" style={{ marginTop: 8 }}>
-          <button className="btn" onClick={() => void api.openFolder('meetings')}>
-            Open Transcripts Folder
+        <h2>Where your files are</h2>
+        <p className="hint">
+          Recordings, transcripts and models stay on this computer, in <code>{state.hardware.data_dir}</code>
+        </p>
+        <div className="row">
+          <button type="button" className="btn" onClick={() => void openFolder('meetings')}>
+            Open transcripts folder
           </button>
-          <button className="btn" onClick={() => void api.openFolder('models')}>
-            Open Models Folder
+          <button type="button" className="btn" onClick={() => void openFolder('models')}>
+            Open models folder
           </button>
         </div>
       </div>
+
+      {state.can_quit ? (
+        <div className="card">
+          <h2>Close the app</h2>
+          <p className="hint">
+            Closing this browser tab does not stop Voice Transcriber, so a recording is never cut off by accident. While it runs, its microphone
+            icon is in the system tray, near the clock; you can open and quit the app there too.
+          </p>
+          <button type="button" className="btn" disabled={quitting} onClick={() => void quit()}>
+            {quitting ? 'Closing…' : 'Quit Voice Transcriber'}
+          </button>
+        </div>
+      ) : null}
+
+      <p className="hint version-line">Voice Transcriber v{state.version}</p>
     </>
   )
 }

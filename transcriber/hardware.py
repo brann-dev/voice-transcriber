@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, runtime
 
 
 def _windows_memory() -> dict[str, float]:
@@ -108,7 +108,7 @@ def detect_nvidia_gpus() -> list[dict[str, Any]]:
     exe = _nvidia_smi_path()
     if not exe:
         return []
-    kwargs: dict[str, Any] = {"text": True, "stderr": subprocess.DEVNULL, "timeout": 5}
+    kwargs: dict[str, Any] = {"text": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 5}
     if sys.platform == "win32":
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     try:
@@ -172,11 +172,10 @@ def disk_free_bytes(folder: Path) -> int:
         return 0
 
 
-def detect_diarize_runtime() -> dict[str, Any]:
-    """Check whether PyTorch + transformers + numpy are importable for Nemotron 3 Diarization."""
-    required = ("torch", "transformers", "numpy")
-    missing = [pkg for pkg in required if importlib.util.find_spec(pkg) is None]
-    return {"available": not missing, "missing": missing}
+def detect_diarize_runtime(root: Path | None = None) -> dict[str, Any]:
+    """Whether speaker labels have something to run in: the app's own environment or this copy's packages."""
+    status = runtime.speaker_runtime_status(root)
+    return {"available": status["available"], "source": status["source"], "missing": status["missing"]}
 
 
 def detect_windows_loopback_runtime() -> bool:
@@ -216,7 +215,7 @@ def detect_hardware(root: Path | None = None) -> dict[str, Any]:
 
     llama_path = paths.find_llama_server(root)
     ffmpeg_path = paths.find_ffmpeg(root)
-    diarize_rt = detect_diarize_runtime()
+    diarize_rt = detect_diarize_runtime(root)
 
     return {
         "os": system,

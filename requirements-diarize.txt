@@ -1,6 +1,8 @@
-# Optional CPU speaker diarization runtime (NVIDIA Nemotron 3 Diarization)
-# On Windows/Linux without needing CUDA PyTorch, install CPU wheels:
-#   pip install --index-url https://download.pytorch.org/whl/cpu torch
-numpy>=1.26.0
-torch>=2.4.0
-transformers>=4.48.0
+# Only for a copy of the app that carries speaker labels inside itself (packaging/build-windows.ps1
+# -IncludeDiarize). Nobody needs to install these by hand: the app fetches exactly these versions
+# into a folder of its own when Speaker Labels are added under Setup (transcriber/runtime.py).
+# The model (NVIDIA Nemotron 3 Diarization) needs Transformers 5.
+#   CPU-only PyTorch: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+numpy==2.5.4
+torch==2.15.0
+transformers==5.23.0

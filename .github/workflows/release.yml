@@ -8,35 +8,66 @@ on:
   workflow_dispatch:
     inputs:
       include_diarize:
-        description: "Bundle CPU PyTorch + transformers for speaker diarization in Windows installer"
+        description: "Carry PyTorch for speaker labels inside the Windows installer (about 150 MB more). Off: the app fetches it itself."
         type: boolean
-        default: true
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A 17-second public sample of speech from llama.cpp's own tests, by commit, for the smoke tests.
+  SAMPLE_URL: https://raw.githubusercontent.com/ggml-org/llama.cpp/bc583e3c63c04a11d287c108ea9e6a515ead0423/tools/mtmd/test-2.mp3
+  SAMPLE_SHA256: cdeac0ded280e18b99afbb7fac86130e4dda4b7d0b252cc22aa3d20679270a1e
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+      - name: The tag is the app's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(python -c "import transcriber; print(transcriber.__version__)")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but transcriber/__init__.py says $version."
+            exit 1
+          fi
+      - name: FFmpeg, so that the tests that read a recording run
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
       - name: Run Python unit tests
         run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: "22"
       - name: Typecheck, test, and build UI
+        if: matrix.os == 'ubuntu-latest'
         working-directory: ui
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run typecheck
           npm test
           npm run build
 
+  # Each build is then used as a new user would use it: set up from nothing with real downloads,
+  # a recording written down with speaker labels, quit (packaging/smoke_test.py). Nothing is
+  # released that did not do that on Windows and Linux.
   build-windows:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,15 +77,35 @@ jobs:
         with:
           node-version: "22"
       - name: Install Inno Setup
-        run: choco install innosetup -y
+        run: choco install innosetup -y --no-progress
       - name: Build Windows installer
         shell: pwsh
         run: |
-          if ("${{ inputs.include_diarize }}" -eq "false") {
-            .\packaging\build-windows.ps1
-          } else {
+          if ("${{ inputs.include_diarize }}" -eq "true") {
             .\packaging\build-windows.ps1 -IncludeDiarize
+          } else {
+            .\packaging\build-windows.ps1
           }
+      - name: Install it and use it as a new user would
+        shell: pwsh
+        env:
+          # The runner has Microsoft's Visual C++ runtime, many new PCs do not: act as if it were
+          # missing, so that fetching it, checking its signature and installing it are tried too.
+          VT_ASSUME_NO_VC_RUNTIME: "1"
+          PYTHONIOENCODING: utf-8
+        run: |
+          $setup = Start-Process -FilePath dist\installer\VoiceTranscriber-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "The installer ended with code $($setup.ExitCode)." }
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\VoiceTranscriber\VoiceTranscriber.exe"
+          if (-not (Test-Path $exe)) { throw "The installer did not put the app at $exe." }
+          Invoke-WebRequest -Uri $env:SAMPLE_URL -OutFile sample.mp3
+          if ((Get-FileHash sample.mp3 -Algorithm SHA256).Hash.ToLower() -ne $env:SAMPLE_SHA256) { throw "The sample recording is not the expected file." }
+          Start-Process -FilePath $exe -ArgumentList "--port", "9977", "--no-browser", "--data-dir", (Join-Path $env:RUNNER_TEMP "vt-data")
+          python packaging\smoke_test.py --port 9977 --audio sample.mp3 --expect moon
+          $result = $LASTEXITCODE
+          Write-Host "Logs of Microsoft's installer, if it ran:"
+          Get-ChildItem -Path $env:TEMP -Filter "dd_vcredist*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)  $($_.Length) bytes" }
+          if ($result -ne 0) { throw "The installed app did not get through a first use." }
       - uses: actions/upload-artifact@v4
         with:
           name: VoiceTranscriber-Windows-Setup
@@ -64,6 +115,7 @@ jobs:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -74,14 +126,27 @@ jobs:
           node-version: "22"
       - name: Build UI & macOS bundle
         run: |
-          (cd ui && npm install --no-audit --no-fund && npm run build)
+          (cd ui && npm ci --no-audit --no-fund && npm run build)
           python -m pip install -r requirements-base.txt pyinstaller
+          python packaging/make_icon.py .build-assets
           python -m PyInstaller --noconfirm --clean --windowed --name VoiceTranscriber \
+            --icon .build-assets/icon.png \
             --add-data "transcriber/static:transcriber/static" \
             --add-data "transcriber/diarize_worker.py:transcriber" \
             --hidden-import transcriber.diarize_worker \
             launcher.py
+          # macOS ends an app that opens the microphone without having said what for.
+          plutil -replace NSMicrophoneUsageDescription -string "Voice Transcriber writes down what is said in your meetings. The sound stays on this Mac." dist/VoiceTranscriber.app/Contents/Info.plist
+          codesign --force --deep --sign - dist/VoiceTranscriber.app
           ditto -c -k --sequesterRsrc --keepParent dist/VoiceTranscriber.app dist/VoiceTranscriber-macos-arm64.zip
+      - name: Use it as a new user would (the Mac build is experimental; a failure here does not stop a release)
+        continue-on-error: true
+        run: |
+          brew install ffmpeg || true
+          curl -fsSL -o sample.mp3 "$SAMPLE_URL"
+          echo "$SAMPLE_SHA256  sample.mp3" | shasum -a 256 -c -
+          dist/VoiceTranscriber.app/Contents/MacOS/VoiceTranscriber --port 9977 --no-browser --no-tray --data-dir "$RUNNER_TEMP/vt-data" &
+          python packaging/smoke_test.py --port 9977 --audio sample.mp3 --expect moon
       - uses: actions/upload-artifact@v4
         with:
           name: VoiceTranscriber-macOS-arm64
@@ -91,6 +156,7 @@ jobs:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -101,7 +167,7 @@ jobs:
           node-version: "22"
       - name: Build UI & Linux bundle
         run: |
-          (cd ui && npm install --no-audit --no-fund && npm run build)
+          (cd ui && npm ci --no-audit --no-fund && npm run build)
           python -m pip install -r requirements-base.txt pyinstaller
           python -m PyInstaller --noconfirm --clean --name voice-transcriber \
             --add-data "transcriber/static:transcriber/static" \
@@ -109,6 +175,12 @@ jobs:
             --hidden-import transcriber.diarize_worker \
             launcher.py
           tar -czf dist/VoiceTranscriber-linux-x64.tar.gz -C dist voice-transcriber
+      - name: Use it as a new user would
+        run: |
+          curl -fsSL -o sample.mp3 "$SAMPLE_URL"
+          echo "$SAMPLE_SHA256  sample.mp3" | sha256sum -c -
+          dist/voice-transcriber/voice-transcriber --port 9977 --no-browser --no-tray --data-dir "$RUNNER_TEMP/vt-data" &
+          python packaging/smoke_test.py --port 9977 --audio sample.mp3 --expect moon
       - uses: actions/upload-artifact@v4
         with:
           name: VoiceTranscriber-Linux-x64
@@ -127,3 +199,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/**/*
+          fail_on_unmatched_files: true

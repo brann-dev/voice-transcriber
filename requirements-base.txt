@@ -2,3 +2,6 @@
 # Optional tray icon (recommended for desktop use):
 pystray>=0.19.5
 Pillow>=10.4.0
+# Asks Windows and macOS themselves which secure connections to trust. Without it a fresh Windows
+# refuses the downloads: Python knows only the certificates that Windows has collected so far.
+truststore==0.10.5 ; sys_platform == "win32" or sys_platform == "darwin"

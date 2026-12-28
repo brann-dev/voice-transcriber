@@ -1,3 +1,5 @@
 -r requirements-base.txt
 # Native Windows WASAPI loopback speaker capture (no virtual audio cable required)
 PyAudioWPatch>=0.2.12.9
+# Makes turning the sound card's 48 kHz stereo into what the speech model hears cheap, all meeting long
+numpy>=1.26.0

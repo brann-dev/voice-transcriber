@@ -1,288 +1,249 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import type { DragEvent } from 'react'
 import { api } from '../api'
-import { COHERE_LANGUAGES, firstInstalledModel, formatClock, hasReadyAsr, speakerCounts } from '../logic'
-import type { AppSettings, AppStateSnapshot } from '../types'
+import { errorText } from '../hooks'
+import type { Uploader } from '../hooks'
+import {
+  COHERE_LANGUAGES,
+  RECORDING_EXTENSIONS,
+  canRecord,
+  checkDroppedFile,
+  firstInstalledModel,
+  formatBytes,
+  isRunning,
+  knownDevice,
+  startBlocked,
+} from '../logic'
+import type { SetupStep } from '../logic'
+import type { AppSettings, AppStateSnapshot, LiveSession } from '../types'
+import { ErrorBanner, ProgressBar } from './common'
+import { LiveCard } from './LiveCard'
 
 interface Props {
   state: AppStateSnapshot
+  uploader: Uploader
   onRefresh: () => Promise<void>
-  onGoSetup: () => void
+  onGoSetup: (step?: SetupStep) => void
   onOpenTranscript: (file: string) => void
 }
 
-export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Props) {
-  const asrModels = state.catalog.filter((m) => m.kind === 'asr')
-  const ready = hasReadyAsr(state.catalog, state.hardware.llama_server)
-  const live = state.live
-  const isRunning = Boolean(live && live.phase !== 'done' && live.phase !== 'error')
+const DISMISSED_KEY = 'vt.dismissedSession'
+const sessionKey = (live: LiveSession) => `${live.id}:${live.began}`
 
-  const [asrModel, setAsrModel] = useState(() => firstInstalledModel(state.catalog, 'asr', state.settings.asr_model))
-  const [listenMode, setListenMode] = useState<AppSettings['listen_mode']>(state.settings.listen_mode)
-  const [cleanMode, setCleanMode] = useState(state.settings.clean_mode)
-  const [language, setLanguage] = useState(state.settings.language)
-  const [contextPrompt, setContextPrompt] = useState(state.settings.context_prompt)
-  const [diarize, setDiarize] = useState(state.settings.diarize)
-  const [keepAudio, setKeepAudio] = useState(state.settings.keep_audio)
-  const [micDevice, setMicDevice] = useState(state.settings.mic_device)
-  const [speakerDevice, setSpeakerDevice] = useState(state.settings.speaker_device)
-  const [myName, setMyName] = useState(state.settings.my_name)
+function readDismissed(): string {
+  try {
+    return sessionStorage.getItem(DISMISSED_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
 
-  const [busy, setBusy] = useState('')
+export function MeetingTab({ state, uploader, onRefresh, onGoSetup, onOpenTranscript }: Props) {
+  // What was changed here and is not yet in the saved settings.
+  const [draft, setDraft] = useState<Partial<AppSettings>>({})
+  const [pressed, setPressed] = useState<'' | 'start' | 'stop'>('')
   const [err, setErr] = useState('')
   const [dragOver, setDragOver] = useState(false)
-  const [dismissedId, setDismissedId] = useState(0)
-  const [now, setNow] = useState(() => Date.now())
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const transcriptRef = useRef<HTMLDivElement>(null)
+  const [dismissed, setDismissed] = useState(readDismissed)
+  const fileInput = useRef<HTMLInputElement>(null)
 
-  const selectedSpec = asrModels.find((m) => m.id === asrModel) || asrModels[0]
-  const selectedReady = Boolean(state.hardware.llama_server) && Boolean(selectedSpec?.installed)
-  const fileReady = selectedReady && Boolean(state.hardware.ffmpeg)
-  const diarizeModelInstalled = state.catalog.some((m) => m.kind === 'diarize' && m.installed)
-  const installedAsrKey = asrModels.filter((m) => m.installed).map((m) => m.id).join(',')
+  const live = state.live
+  const running = isRunning(live)
+  const installed = state.catalog.filter((m) => m.kind === 'asr' && m.installed)
+  const opts: AppSettings = { ...state.settings, ...draft }
+  opts.asr_model = firstInstalledModel(state.catalog, 'asr', opts.asr_model)
+  opts.mic_device = knownDevice(state.devices.mics, opts.mic_device)
+  opts.speaker_device = knownDevice(state.devices.speakers, opts.speaker_device)
 
-  useEffect(() => {
-    if (!selectedSpec?.installed) {
-      const fallback = firstInstalledModel(state.catalog, 'asr', asrModel)
-      if (fallback !== asrModel) setAsrModel(fallback)
-    }
-  }, [installedAsrKey])
+  const spec = installed.find((m) => m.id === opts.asr_model)
+  const speakerLabels = state.catalog.some((m) => m.kind === 'diarize' && m.installed)
+  const uploading = uploader.upload
+  const blocked = uploading ? 'A recording is being opened.' : startBlocked(state, opts.asr_model)
+  const canDrop = !blocked && Boolean(state.hardware.ffmpeg)
 
-  useEffect(() => {
-    if (!isRunning) return
-    const timer = window.setInterval(() => setNow(Date.now()), 500)
-    return () => clearInterval(timer)
-  }, [isRunning])
-
-  useEffect(() => {
-    const box = transcriptRef.current
-    if (box) box.scrollTop = box.scrollHeight
-  }, [live?.lines.length])
-
-  const currentOpts = (): Partial<AppSettings> => ({
-    asr_model: asrModel,
-    listen_mode: listenMode,
-    clean_mode: cleanMode,
-    language,
-    context_prompt: contextPrompt,
-    diarize,
-    keep_audio: keepAudio,
-    mic_device: micDevice,
-    speaker_device: speakerDevice,
-    my_name: myName,
-  })
-
-  async function startLive() {
-    setErr('')
-    setBusy('Starting…')
+  /** Choices are kept as they are made, so that a look at another tab does not lose them. */
+  async function save(change: Partial<AppSettings>) {
+    const keys = Object.keys(change) as (keyof AppSettings)[]
+    if (keys.every((key) => state.settings[key] === change[key] && !(key in draft))) return
+    setDraft((prev) => ({ ...prev, ...change }))
     try {
-      await api.startSession(currentOpts())
+      await api.saveSettings(change)
       await onRefresh()
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not start recording.')
-    } finally {
-      setBusy('')
+      setDraft((prev) => {
+        const rest = { ...prev }
+        for (const key of keys) if (rest[key] === change[key]) delete rest[key]
+        return rest
+      })
+    } catch {
+      /* the choice stays on this page, and goes along when the recording starts */
     }
   }
 
-  async function stopLive() {
+  async function start() {
     setErr('')
-    setBusy('Stopping…')
+    setPressed('start')
+    try {
+      await api.startSession(opts)
+      await onRefresh()
+    } catch (e) {
+      setErr(errorText(e, 'The recording could not be started.'))
+    } finally {
+      setPressed('')
+    }
+  }
+
+  async function stop() {
+    setErr('')
+    setPressed('stop')
     try {
       await api.stopSession()
       await onRefresh()
     } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not stop recording.')
+      setErr(errorText(e, 'The recording could not be stopped.'))
     } finally {
-      setBusy('')
+      setPressed('')
     }
   }
 
-  async function handleFile(file: File | null) {
+  function takeFiles(files: FileList | null) {
+    const file = files?.[0]
     if (!file) return
-    setErr('')
-    setBusy(`Uploading ${file.name}…`)
-    try {
-      await api.uploadFile(file, currentOpts())
-      await onRefresh()
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : 'Could not transcribe file.')
-    } finally {
-      setBusy('')
-      if (fileInputRef.current) fileInputRef.current.value = ''
-    }
+    uploader.clearError()
+    const problem =
+      blocked || (files.length > 1 ? 'One recording at a time: drop them one after the other.' : '') || checkDroppedFile(file)
+    setErr(problem)
+    if (!problem) uploader.start(file, opts)
   }
 
   function onDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault()
     setDragOver(false)
-    if (isRunning || !fileReady) return
-    const file = e.dataTransfer.files?.[0] || null
-    void handleFile(file)
+    if (!state.hardware.ffmpeg) setErr('Opening a recording needs audio & video file support. Add it in Setup first.')
+    else takeFiles(e.dataTransfer.files)
   }
 
-  async function refreshDevices() {
+  function dismiss(which: LiveSession) {
+    setDismissed(sessionKey(which))
     try {
-      await api.refreshDevices()
-      await onRefresh()
+      sessionStorage.setItem(DISMISSED_KEY, sessionKey(which))
     } catch {
-      /* ignore */
+      /* it then comes back after a reload */
     }
   }
 
-  const elapsed = live
-    ? isRunning
-      ? Math.max(live.seconds, Math.round(now / 1000 - live.began))
-      : live.seconds
-    : 0
+  const liveCard =
+    live && (running || sessionKey(live) !== dismissed) ? (
+      <LiveCard
+        key={sessionKey(live)}
+        live={live}
+        myName={state.settings.my_name}
+        stopping={pressed === 'stop'}
+        onStop={() => void stop()}
+        onOpen={onOpenTranscript}
+        onDismiss={() => dismiss(live)}
+      />
+    ) : null
 
-  const speakers = live ? speakerCounts(live.lines) : []
+  if (!canRecord(state) && !running) {
+    return (
+      <>
+        {liveCard}
+        <div className="card empty-state">
+          <h2>Let&apos;s set up this computer first</h2>
+          <p className="hint">
+            Voice Transcriber writes down your meetings on this computer, so it needs a speech model here. Setup picks the right one and installs
+            it with one button.
+          </p>
+          <button type="button" className="btn primary large" onClick={() => onGoSetup()}>
+            Go to Setup
+          </button>
+        </div>
+      </>
+    )
+  }
+
+  const uploadPercent = uploading && uploading.total > 0 ? (100 * uploading.sent) / uploading.total : 0
 
   return (
     <>
-      {!ready ? (
-        <div className="banner warn">
-          <div>
-            <strong>Finish quick setup before your first recording.</strong>
-            <div className="hint">
-              A guided 2-minute setup installs {!state.hardware.llama_server ? 'the offline speech engine and ' : ''}a speech model on your computer.
-            </div>
-          </div>
-          <button className="btn primary" onClick={onGoSetup}>
-            Continue Setup
-          </button>
-        </div>
-      ) : null}
+      <ErrorBanner text={err} onDismiss={() => setErr('')} />
+      <ErrorBanner text={uploader.error} onDismiss={uploader.clearError} />
 
-      {err ? <div className="banner error">{err}</div> : null}
-
-      {live && (isRunning || (live.id !== dismissedId && (live.phase === 'done' || live.phase === 'error'))) ? (
-        <div className="card">
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <div className="row">
-              <span className="clock">{formatClock(elapsed)}</span>
+      {uploading ? (
+        <section className="card" aria-label="Recording being opened">
+          <div className="row between">
+            <div className="row live-head">
+              <span className="clock">{Math.floor(uploadPercent)}%</span>
               <div>
-                <strong>
-                  {live.phase === 'starting' && 'Loading speech model…'}
-                  {live.phase === 'listening' && 'Listening & transcribing'}
-                  {live.phase === 'stopping' && 'Finishing the last few seconds…'}
-                  {live.phase === 'done' && 'Transcript saved'}
-                  {live.phase === 'error' && 'Stopped with an error'}
-                </strong>
-                <div className="hint">{live.about}</div>
+                <strong>Opening {uploading.name}</strong>
+                <div className="hint num">
+                  {formatBytes(uploading.sent)} of {formatBytes(uploading.total)} copied to the app&apos;s folder on this computer
+                </div>
               </div>
             </div>
-            <div className="row">
-              {isRunning ? (
-                <button className="btn danger large" disabled={Boolean(busy) || live.phase === 'stopping'} onClick={stopLive}>
-                  {live.phase === 'stopping' ? 'Finishing…' : 'Stop Recording'}
-                </button>
-              ) : (
-                <>
-                  {live.file ? (
-                    <button className="btn primary" onClick={() => onOpenTranscript(live.file)}>
-                      Open &amp; Summarize Transcript
-                    </button>
-                  ) : null}
-                  <button className="btn" onClick={() => setDismissedId(live.id)}>
-                    Dismiss
-                  </button>
-                </>
-              )}
-            </div>
+            <button type="button" className="btn large" onClick={uploader.cancel}>
+              Cancel
+            </button>
           </div>
-
-          {speakers.length > 0 ? (
-            <div className="chips">
-              {speakers.map((s) => (
-                <span key={s.who} className={isRunning && s.last ? 'chip accent' : 'chip'}>
-                  {s.who}: {s.count} {s.count === 1 ? 'line' : 'lines'}
-                </span>
-              ))}
-            </div>
-          ) : null}
-
-          {live.messages.length > 0 ? (
-            <div style={{ margin: '8px 0' }}>
-              {live.messages.slice(-4).map((msg, i) => (
-                <div key={i} className="hint">
-                  {msg}
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {live.lines.length > 0 ? (
-            <div className="transcript-box" ref={transcriptRef}>
-              {live.lines.map((line, idx) => (
-                <p key={idx} className="line">
-                  <time>{line.time}</time>
-                  <b>{line.who}:</b>
-                  {line.text}
-                </p>
-              ))}
-            </div>
-          ) : isRunning ? (
-            <p className="hint">Lines will appear here automatically at each pause or speaker change.</p>
-          ) : live.phase === 'done' ? (
-            <p className="hint">No speech was detected in this recording.</p>
-          ) : null}
-        </div>
-      ) : null}
+          <ProgressBar percent={uploadPercent} label="Copied" />
+        </section>
+      ) : (
+        liveCard
+      )}
 
       <div className="card">
         <div className="grid-2">
           <div>
-            <h2>Record a live meeting</h2>
+            <h2>Record a meeting</h2>
             <p className="hint">
-              Captures your microphone and meeting audio directly — nothing joins the call, and nothing leaves your computer. Wear headphones so others aren&apos;t heard twice.
+              Records your microphone and what you hear, right on this computer. Nothing joins the call and nothing is sent anywhere. Wear
+              headphones, so the others are not heard twice.
             </p>
-            <button
-              className="btn primary large"
-              disabled={!selectedReady || isRunning || Boolean(busy)}
-              onClick={startLive}
-              style={{ marginTop: 8 }}
-            >
-              {busy || 'Start Meeting Recording'}
+            <button type="button" className="btn primary large start-btn" disabled={Boolean(blocked || pressed)} onClick={() => void start()}>
+              {pressed === 'start' ? 'Starting…' : 'Start recording'}
             </button>
-            {ready && !selectedReady && selectedSpec ? (
-              <p className="hint" style={{ marginTop: 8 }}>
-                {selectedSpec.name} isn&apos;t downloaded yet.{' '}
-                <button type="button" className="btn" style={{ padding: '3px 9px', fontSize: '0.82rem' }} onClick={onGoSetup}>
-                  Download in Setup
-                </button>
-              </p>
-            ) : null}
+            {blocked && !running && !uploading ? <p className="hint">{blocked}</p> : null}
           </div>
 
           <div>
-            <h2>Or drop an audio / video file</h2>
+            <h2>Or use a recording you have</h2>
             <div
-              className={`dropzone${dragOver ? ' over' : ''}${isRunning || !fileReady ? ' disabled' : ''}`}
+              className={`dropzone${dragOver ? ' over' : ''}${canDrop ? '' : ' disabled'}`}
+              role="button"
+              tabIndex={canDrop ? 0 : -1}
+              aria-disabled={!canDrop}
               onDragOver={(e) => {
                 e.preventDefault()
-                if (!isRunning && fileReady) setDragOver(true)
+                if (canDrop) setDragOver(true)
               }}
               onDragLeave={() => setDragOver(false)}
               onDrop={onDrop}
-              onClick={() => !isRunning && fileReady && fileInputRef.current?.click()}
+              onClick={() => canDrop && fileInput.current?.click()}
+              onKeyDown={(e) => {
+                if (canDrop && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault()
+                  fileInput.current?.click()
+                }
+              }}
             >
-              <strong>Drag &amp; drop a recording here</strong>
-              <div className="hint">MP3, WAV, M4A, MP4, MKV, OGG, FLAC, WebM — or click to browse</div>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".wav,.mp3,.m4a,.mp4,.mkv,.mov,.ogg,.opus,.flac,.webm,.aac,.wma"
-                style={{ display: 'none' }}
-                onChange={(e) => void handleFile(e.target.files?.[0] || null)}
-              />
+              <strong>Drop an audio or video file here</strong>
+              <div className="hint">or click to choose one: MP3, WAV, M4A, MP4, MKV, MOV, OGG, FLAC, WebM, up to 8 GB</div>
             </div>
+            <input
+              ref={fileInput}
+              type="file"
+              accept={RECORDING_EXTENSIONS.join(',')}
+              hidden
+              onChange={(e) => {
+                takeFiles(e.target.files)
+                e.target.value = ''
+              }}
+            />
             {!state.hardware.ffmpeg ? (
-              <p className="hint" style={{ marginTop: 8 }}>
-                File support (FFmpeg) is needed for MP3/MP4 recordings.{' '}
-                <button type="button" className="btn" style={{ padding: '3px 9px', fontSize: '0.82rem' }} onClick={onGoSetup}>
-                  Install in Setup
+              <p className="hint">
+                This needs audio &amp; video file support.{' '}
+                <button type="button" className="link-btn" onClick={() => onGoSetup(1)}>
+                  Add it in Setup
                 </button>
               </p>
             ) : null}
@@ -295,63 +256,63 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
         <div className="grid-2">
           <div>
             <div className="field">
-              <label htmlFor="asr-select">Speech Model</label>
-              <select id="asr-select" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} disabled={isRunning}>
-                {asrModels.map((m) => (
+              <label htmlFor="asr-select">Speech model</label>
+              <select id="asr-select" value={opts.asr_model} onChange={(e) => void save({ asr_model: e.target.value })} disabled={running}>
+                {installed.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.name} {m.installed ? '✓' : '(not downloaded)'}
+                    {m.name}
                   </option>
                 ))}
               </select>
-              {selectedSpec ? <span className="hint">{selectedSpec.tagline}</span> : null}
+              {spec ? <span className="hint">{spec.tagline}</span> : null}
             </div>
 
-            {selectedSpec?.supports_clean ? (
+            {spec?.supports_clean ? (
               <label className="check">
                 <input
                   type="checkbox"
-                  checked={cleanMode}
-                  onChange={(e) => setCleanMode(e.target.checked)}
-                  disabled={isRunning}
+                  checked={opts.clean_mode}
+                  onChange={(e) => void save({ clean_mode: e.target.checked })}
+                  disabled={running}
                 />
                 <span>
-                  <strong>Clean mode</strong> — strip filler words (&ldquo;um&rdquo;, &ldquo;uh&rdquo;, false starts)
+                  <strong>Clean mode</strong> — leave out filler words (&ldquo;um&rdquo;, &ldquo;uh&rdquo;, false starts)
                 </span>
               </label>
             ) : null}
 
-            {selectedSpec?.family === 'cohere' ? (
-              <>
-                <div className="field">
-                  <label htmlFor="lang-select">Meeting language (pick English if your calls are in English for best accuracy)</label>
-                  <select id="lang-select" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={isRunning}>
-                    {COHERE_LANGUAGES.map(([code, label]) => (
-                      <option key={code} value={code}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <p className="hint" style={{ marginTop: 4 }}>
-                  Note: Cohere does not support custom name or jargon hints — switch to <strong>Qwen3-ASR</strong> for meetings with unusual names or acronyms.
-                </p>
-              </>
+            {spec?.family === 'cohere' ? (
+              <div className="field">
+                <label htmlFor="lang-select">Meeting language</label>
+                <select id="lang-select" value={opts.language} onChange={(e) => void save({ language: e.target.value })} disabled={running}>
+                  {COHERE_LANGUAGES.map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint">
+                  Choosing the language gives the best accuracy. For meetings full of unusual names or abbreviations, a Qwen speech model takes
+                  spelling hints.
+                </span>
+              </div>
             ) : null}
 
-            {selectedSpec?.supports_context_prompt ? (
+            {spec?.supports_context_prompt ? (
               <div className="field highlight-field">
                 <label htmlFor="context-prompt">
-                  Custom names &amp; jargon <span className="chip accent" style={{ marginLeft: 4 }}>Recommended</span>
+                  Names &amp; jargon <span className="chip accent">Recommended</span>
                 </label>
                 <input
                   id="context-prompt"
                   type="text"
                   placeholder="e.g. Anirudh, Subodh, Kubernetes, Q4 roadmap"
-                  value={contextPrompt}
-                  onChange={(e) => setContextPrompt(e.target.value)}
-                  disabled={isRunning}
+                  value={opts.context_prompt}
+                  onChange={(e) => setDraft((prev) => ({ ...prev, context_prompt: e.target.value }))}
+                  onBlur={(e) => void save({ context_prompt: e.target.value })}
+                  disabled={running}
                 />
-                <span className="hint">List teammates&apos; names, clients, or technical terms so Qwen3-ASR spells them accurately. Saved automatically for next time.</span>
+                <span className="hint">List teammates, clients or technical terms so they are spelled right. Remembered for next time.</span>
               </div>
             ) : null}
           </div>
@@ -361,45 +322,53 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
               <label htmlFor="listen-mode">What to listen to</label>
               <select
                 id="listen-mode"
-                value={listenMode}
-                onChange={(e) => setListenMode(e.target.value as AppSettings['listen_mode'])}
-                disabled={isRunning}
+                value={opts.listen_mode}
+                onChange={(e) => void save({ listen_mode: e.target.value as AppSettings['listen_mode'] })}
+                disabled={running}
               >
-                <option value="both">My Microphone + Meeting Audio (Speakers)</option>
-                <option value="speakers">Meeting Audio Only (video, webinar, podcast)</option>
-                <option value="mic">My Microphone Only (dictation, solo notes)</option>
+                <option value="both">My microphone and the meeting audio</option>
+                <option value="speakers">Meeting audio only (video, webinar, podcast)</option>
+                <option value="mic">My microphone only (dictation, notes)</option>
               </select>
             </div>
+            {state.devices.note ? <p className="hint device-note">{state.devices.note}</p> : null}
 
             <label className="check">
-              <input type="checkbox" checked={diarize} onChange={(e) => setDiarize(e.target.checked)} disabled={isRunning} />
+              <input
+                type="checkbox"
+                checked={opts.diarize && speakerLabels}
+                onChange={(e) => void save({ diarize: e.target.checked })}
+                disabled={running || !speakerLabels}
+              />
               <span>
-                <strong>Tell different speakers apart</strong> (Speaker 1, Speaker 2, + {state.voices.length} saved{' '}
-                {state.voices.length === 1 ? 'voice' : 'voices'})
-                {!diarizeModelInstalled ? (
-                  <div className="hint">Optional — download Speaker Labels in Setup to separate multiple voices (otherwise others show as &ldquo;Them&rdquo;).</div>
-                ) : null}
+                <strong>Tell speakers apart</strong>
+                {speakerLabels
+                  ? ` — every voice gets its own label${state.voices.length ? `, and ${state.voices.length} remembered ${state.voices.length === 1 ? 'voice' : 'voices'} a name` : ''}`
+                  : ' — not installed yet, so the others all appear as “Them”'}
               </span>
             </label>
+            {!speakerLabels ? (
+              <button type="button" className="link-btn under-check" onClick={() => onGoSetup(3)}>
+                Add speaker labels in Setup
+              </button>
+            ) : null}
 
             <label className="check">
-              <input type="checkbox" checked={keepAudio} onChange={(e) => setKeepAudio(e.target.checked)} disabled={isRunning} />
+              <input type="checkbox" checked={opts.keep_audio} onChange={(e) => void save({ keep_audio: e.target.checked })} disabled={running} />
               <span>
-                <strong>Keep audio clips</strong> (needed to save teammate voices for automatic naming next time)
+                <strong>Keep the audio clips</strong> — needed to remember a teammate&apos;s voice, so they are recognized next time
               </span>
             </label>
           </div>
         </div>
 
-        <details style={{ marginTop: 10 }}>
-          <summary className="hint" style={{ cursor: 'pointer' }}>
-            Audio devices &amp; your name
-          </summary>
-          <div className="grid-2" style={{ marginTop: 10 }}>
+        <details className="advanced">
+          <summary className="details-summary">Audio devices &amp; your name</summary>
+          <div className="grid-2">
             <div className="field">
               <label htmlFor="mic-dev">Microphone</label>
-              <select id="mic-dev" value={micDevice} onChange={(e) => setMicDevice(e.target.value)} disabled={isRunning}>
-                <option value="">Default microphone</option>
+              <select id="mic-dev" value={opts.mic_device} onChange={(e) => void save({ mic_device: e.target.value })} disabled={running}>
+                <option value="">System default</option>
                 {state.devices.mics.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.label}
@@ -408,9 +377,14 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
               </select>
             </div>
             <div className="field">
-              <label htmlFor="spk-dev">Computer audio (what you hear in headphones/speakers)</label>
-              <select id="spk-dev" value={speakerDevice} onChange={(e) => setSpeakerDevice(e.target.value)} disabled={isRunning}>
-                <option value="">Default speakers</option>
+              <label htmlFor="spk-dev">Meeting audio (what you hear)</label>
+              <select
+                id="spk-dev"
+                value={opts.speaker_device}
+                onChange={(e) => void save({ speaker_device: e.target.value })}
+                disabled={running}
+              >
+                <option value="">System default</option>
                 {state.devices.speakers.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.label}
@@ -419,23 +393,23 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
               </select>
             </div>
           </div>
-          <div className="row" style={{ justifyContent: 'space-between' }}>
-            <div className="field" style={{ flex: 1, minWidth: 220, marginBottom: 0 }}>
-              <label htmlFor="my-name">Label for your microphone (default: Me)</label>
+          <div className="row between bottom">
+            <div className="field grow">
+              <label htmlFor="my-name">Your name in the transcript</label>
               <input
                 id="my-name"
                 type="text"
                 placeholder="Me"
-                value={myName}
-                onChange={(e) => setMyName(e.target.value)}
-                disabled={isRunning}
+                value={opts.my_name}
+                onChange={(e) => setDraft((prev) => ({ ...prev, my_name: e.target.value }))}
+                onBlur={(e) => void save({ my_name: e.target.value.trim() })}
+                disabled={running}
               />
             </div>
-            <button className="btn" type="button" onClick={refreshDevices}>
-              Refresh Devices
+            <button type="button" className="btn" onClick={() => void api.refreshDevices().then(onRefresh).catch(() => {})}>
+              Look for devices again
             </button>
           </div>
-          {state.devices.note ? <p className="hint">{state.devices.note}</p> : null}
         </details>
       </div>
     </>

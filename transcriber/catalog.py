@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, runtime
 
 COHERE_LANGUAGES: dict[str, str] = {
     "ar": "Arabic",
@@ -55,7 +55,7 @@ MODELS: tuple[ModelSpec, ...] = (
         repo_id="ggml-org/cohere-transcribe-2.0-GGUF",
         quant_hint="Q8_0",
         needs_mmproj=True,
-        size_gb=2.5,
+        size_gb=2.3,
         min_vram_gb=4.0,
         languages="14 languages (English, French, German, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Chinese, Japanese, Korean, Vietnamese, Arabic)",
         license="Apache 2.0",
@@ -71,7 +71,7 @@ MODELS: tuple[ModelSpec, ...] = (
         repo_id="ggml-org/cohere-transcribe-2.0-nano-GGUF",
         quant_hint="Q8_0",
         needs_mmproj=True,
-        size_gb=0.6,
+        size_gb=0.5,
         min_vram_gb=0.0,
         languages="14 languages (English, French, German, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Chinese, Japanese, Korean, Vietnamese, Arabic)",
         license="Apache 2.0",
@@ -87,7 +87,7 @@ MODELS: tuple[ModelSpec, ...] = (
         repo_id="ggml-org/Qwen3-ASR-1.7B-GGUF",
         quant_hint="Q8_0",
         needs_mmproj=True,
-        size_gb=2.2,
+        size_gb=2.5,
         min_vram_gb=4.0,
         languages="52 languages & dialects",
         license="Apache 2.0",
@@ -103,7 +103,7 @@ MODELS: tuple[ModelSpec, ...] = (
         repo_id="ggml-org/Qwen3-ASR-0.6B-GGUF",
         quant_hint="Q8_0",
         needs_mmproj=True,
-        size_gb=0.8,
+        size_gb=1.0,
         min_vram_gb=0.0,
         languages="52 languages & dialects",
         license="Apache 2.0",
@@ -131,10 +131,10 @@ MODELS: tuple[ModelSpec, ...] = (
         name="Gemma 4 E4B (Alternative Summary Writer)",
         tagline="Alternative compact offline writer for meeting summaries and action items.",
         repo_id="ggml-org/gemma-4-E4B-it-GGUF",
-        quant_hint="Q4_K_M",
+        quant_hint="Q4_0",
         needs_mmproj=False,
-        size_gb=3.2,
-        min_vram_gb=4.5,
+        size_gb=4.6,
+        min_vram_gb=6.0,
         languages="Multilingual",
         license="Apache 2.0",
     ),
@@ -147,7 +147,7 @@ MODELS: tuple[ModelSpec, ...] = (
         repo_id="nvidia/Nemotron-3-Diarization",
         quant_hint="",
         needs_mmproj=False,
-        size_gb=0.45,
+        size_gb=0.7,
         min_vram_gb=0.0,
         languages="Works in any language (listens to voice tone)",
         license="NVIDIA Open Model",
@@ -155,6 +155,15 @@ MODELS: tuple[ModelSpec, ...] = (
 )
 
 MODEL_BY_ID: dict[str, ModelSpec] = {spec.id: spec for spec in MODELS}
+DIARIZE_ID = "nemotron-3-diarization"
+
+# Files that sit beside a model in its repository and are no model to load: the audio or
+# picture reader (mmproj) and the draft heads for faster writing (mtp).
+SIDE_FILE_PREFIXES = ("mmproj", "mtp-")
+
+
+def is_side_file(name: str) -> bool:
+    return name.lower().startswith(SIDE_FILE_PREFIXES)
 
 
 def model_folder(model_id: str, root: Path | None = None) -> Path:
@@ -180,10 +189,12 @@ def installed_files(model_id: str, root: Path | None = None) -> dict[str, Any] |
     if mpath.is_file():
         try:
             manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("not a manifest")
             if spec.kind == "diarize":
-                if (folder / "config.json").is_file() and (
-                    (folder / "model.safetensors").is_file() or any(folder.glob("*.safetensors"))
-                ):
+                needed = [name for name in manifest.get("files") or [] if str(name).endswith((".json", ".safetensors"))]
+                if (folder / "config.json").is_file() and any(folder.glob("*.safetensors")) and all(
+                        (folder / name).is_file() for name in needed):
                     return {"dir": str(folder), "files": manifest.get("files", [])}
             else:
                 model_rel = manifest.get("model_file")
@@ -201,13 +212,16 @@ def installed_files(model_id: str, root: Path | None = None) -> dict[str, Any] |
 
     # Fallback scan so manually copied GGUF/HF folders also work immediately.
     if spec.kind == "diarize":
-        if (folder / "config.json").is_file() and any(folder.glob("*.safetensors")):
+        # Without the manifest, which is written last, a download may have ended half way: everything
+        # the model is loaded with has to be there, and nothing half fetched beside it.
+        if (all((folder / name).is_file() for name in ("config.json", "processor_config.json"))
+                and any(folder.glob("*.safetensors")) and not any(folder.glob("*.part"))):
             return {"dir": str(folder), "files": [p.name for p in sorted(folder.iterdir()) if p.is_file()]}
         return None
 
     ggufs = sorted(p for p in folder.glob("*.gguf") if p.is_file())
     mmprojs = [p for p in ggufs if p.name.lower().startswith("mmproj")]
-    mains = [p for p in ggufs if not p.name.lower().startswith("mmproj")]
+    mains = [p for p in ggufs if not is_side_file(p.name)]
     if not mains:
         return None
     if spec.needs_mmproj and not mmprojs:
@@ -229,15 +243,95 @@ def recommended_ids(hw: dict[str, Any]) -> set[str]:
     return {"cohere-2.0-nano", "qwen3-asr-0.6b", "nemotron-3-diarization"}
 
 
+def quick_asr_id(hw: dict[str, Any]) -> str:
+    """The one speech model the one-click setup picks for this computer."""
+    return "cohere-2.0" if hw.get("tier") == "gpu_full" else "cohere-2.0-nano"
+
+
+def speaker_labels_ready(root: Path | None = None) -> bool:
+    """Speaker labels need two things: the model, and the software that runs it."""
+    return installed_files(DIARIZE_ID, root) is not None and bool(runtime.speaker_runtime_status(root)["available"])
+
+
 def catalog_status(hw: dict[str, Any], root: Path | None = None) -> list[dict[str, Any]]:
     rec = recommended_ids(hw)
     rows: list[dict[str, Any]] = []
     for spec in MODELS:
         found = installed_files(spec.id, root)
+        installed = speaker_labels_ready(root) if spec.kind == "diarize" else found is not None
         rows.append({
             **asdict(spec),
-            "installed": found is not None,
+            "installed": installed,
             "recommended": spec.id in rec,
             "paths": found or {},
         })
     return rows
+
+
+def engine_size_gb(hw: dict[str, Any]) -> float:
+    """Roughly what the engine's download weighs: the NVIDIA build brings its own CUDA libraries."""
+    if hw.get("backend") == "cuda" and str(hw.get("platform_tag", "")).startswith("windows"):
+        return 0.8
+    return 0.03
+
+
+def quick_setup_plan(hw: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
+    """What "set everything up for me" would fetch on this computer, and what is there already."""
+    platform_tag = str(hw.get("platform_tag", ""))
+    items: list[dict[str, Any]] = []
+
+    items.append({
+        "target": "runtime:llama-server",
+        "label": "Private AI engine",
+        "detail": "Runs the speech model on your "
+                  + {"cuda": "NVIDIA graphics card", "metal": "Apple chip"}.get(str(hw.get("backend")), "computer"),
+        "size_gb": engine_size_gb(hw),
+        "done": bool(hw.get("llama_server")),
+    })
+    if not platform_tag.startswith("macos"):
+        items.append({
+            "target": "runtime:ffmpeg",
+            "label": "Audio & video file support",
+            "detail": "Lets you drop in MP3, M4A and MP4 recordings",
+            "size_gb": 0.2 if platform_tag.startswith("windows") else 0.07,
+            "done": bool(hw.get("ffmpeg")),
+        })
+
+    installed_asr = [spec for spec in MODELS if spec.kind == "asr" and installed_files(spec.id, root)]
+    asr = installed_asr[0] if installed_asr else MODEL_BY_ID[quick_asr_id(hw)]
+    items.append({
+        "target": f"model:{asr.id}",
+        "label": asr.name.split(" (")[0],
+        "detail": "The speech-to-text model picked for this computer" if not installed_asr else "Speech-to-text model",
+        "size_gb": asr.size_gb,
+        "done": bool(installed_asr),
+    })
+
+    diarize = MODEL_BY_ID[DIARIZE_ID]
+    items.append({
+        "target": f"model:{DIARIZE_ID}",
+        "label": "Speaker labels",
+        "detail": "Shows who said each line when several people talk",
+        "size_gb": diarize.size_gb,
+        "done": speaker_labels_ready(root),
+    })
+
+    llm = MODEL_BY_ID["qwen3.5-4b"]
+    llm_done = any(spec.kind == "llm" and installed_files(spec.id, root) for spec in MODELS)
+    optional = [{
+        "target": f"model:{llm.id}",
+        "label": "Offline meeting summaries",
+        "detail": "Writes recaps and action items on your computer. Without it you can still copy a transcript "
+                  "into ChatGPT or Claude.",
+        "size_gb": llm.size_gb,
+        "done": llm_done,
+        "suggested": hw.get("tier") in ("gpu_full", "gpu_compact"),
+    }]
+
+    todo = [item for item in items if not item["done"]]
+    return {
+        "ready": not todo,
+        "items": items,
+        "optional": optional,
+        "total_gb": round(sum(item["size_gb"] for item in todo), 1),
+    }

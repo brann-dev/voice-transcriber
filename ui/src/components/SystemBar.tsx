@@ -57,18 +57,18 @@ export function SystemBar({ busy }: { busy: boolean }) {
           {metrics.gpus.map((gpu) => (
             <span key={gpu.index} className="sysbar-item" title={gpu.name}>
               <span className="sysbar-label">
-                {metrics.gpus.length > 1 ? `GPU ${gpu.index}` : shortGpuName(gpu.name)}
+                {metrics.gpus.length > 1 ? shortGpuName(gpu.name) : 'Graphics card'}
               </span>
               <MeterBar percent={gpu.percent} tone="accent" />
               <span className="sysbar-val">
-                {gpu.used_gb.toFixed(1)} / {gpu.total_gb.toFixed(0)} GB VRAM
+                {gpu.used_gb.toFixed(1)} / {gpu.total_gb.toFixed(0)} GB
               </span>
             </span>
           ))}
 
           {metrics.ram.total_gb > 0 ? (
             <span className="sysbar-item">
-              <span className="sysbar-label">RAM</span>
+              <span className="sysbar-label">Memory</span>
               <MeterBar percent={metrics.ram.percent} tone="ram" />
               <span className="sysbar-val">
                 {metrics.ram.used_gb.toFixed(1)} / {metrics.ram.total_gb.toFixed(0)} GB
@@ -76,7 +76,9 @@ export function SystemBar({ busy }: { busy: boolean }) {
             </span>
           ) : null}
 
-          <span className="sysbar-item muted">{metrics.engine_status}</span>
+          <span className="sysbar-item muted sysbar-status" title={metrics.engine_status}>
+            {metrics.engine_status}
+          </span>
         </div>
 
         <button
@@ -95,7 +97,7 @@ export function SystemBar({ busy }: { busy: boolean }) {
             <div key={gpu.index} className="sysbar-row">
               <div className="sysbar-row-head">
                 <strong>
-                  GPU {gpu.index}: {gpu.name}
+                  Graphics card: {gpu.name}
                 </strong>
                 <span className="sysbar-val">
                   {gpu.used_gb.toFixed(1)} / {gpu.total_gb.toFixed(1)} GB used · {gpu.free_gb.toFixed(1)} GB free
@@ -115,7 +117,7 @@ export function SystemBar({ busy }: { busy: boolean }) {
           {metrics.ram.total_gb > 0 ? (
             <div className="sysbar-row">
               <div className="sysbar-row-head">
-                <strong>System Memory (RAM)</strong>
+                <strong>Memory</strong>
                 <span className="sysbar-val">
                   {metrics.ram.used_gb.toFixed(1)} / {metrics.ram.total_gb.toFixed(1)} GB used · {metrics.ram.free_gb.toFixed(1)} GB available
                 </span>

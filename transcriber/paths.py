@@ -4,12 +4,17 @@ from __future__ import annotations
 import json
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 APP_NAME = "VoiceTranscriber"
+# Where Homebrew puts programs. An app opened from Finder does not have these on its PATH.
+MAC_TOOL_FOLDERS = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
 def data_dir() -> Path:
@@ -71,8 +76,20 @@ def uploads_dir(root: Path | None = None) -> Path:
     return path
 
 
+def runtime_dir(root: Path | None = None) -> Path:
+    """Where the app keeps what it fetches to run add-ons (the speaker-labels Python environment)."""
+    path = (root or data_dir()) / "runtime"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def settings_file(root: Path | None = None) -> Path:
     return (root or data_dir()) / "settings.json"
+
+
+def instance_file(root: Path | None = None) -> Path:
+    """Written while the app runs, so a second launch can find the first and open it."""
+    return (root or data_dir()) / "instance.json"
 
 
 def notes_format_file(root: Path | None = None) -> Path:
@@ -81,6 +98,9 @@ def notes_format_file(root: Path | None = None) -> Path:
 
 def static_dir() -> Path:
     """Built React UI assets (works both from source and inside a PyInstaller bundle)."""
+    override = os.environ.get("VT_STATIC_DIR")     # for trying a build of the page before it replaces the real one
+    if override:
+        return Path(override).expanduser()
     frozen = getattr(sys, "_MEIPASS", None)
     if frozen:
         candidate = Path(frozen) / "transcriber" / "static"
@@ -104,7 +124,7 @@ def find_llama_server(root: Path | None = None) -> Path | None:
 
 
 def find_ffmpeg(root: Path | None = None) -> Path | None:
-    """Locate ffmpeg executable: override env -> app bin/ffmpeg -> PATH."""
+    """Locate ffmpeg executable: override env -> app bin/ffmpeg -> PATH -> Homebrew's folders on a Mac."""
     exe = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
     override = os.environ.get("VT_FFMPEG", "").strip()
     if override and Path(override).is_file():
@@ -114,7 +134,14 @@ def find_ffmpeg(root: Path | None = None) -> Path | None:
         if candidate.is_file():
             return candidate
     on_path = shutil.which(exe) or shutil.which("ffmpeg")
-    return Path(on_path) if on_path else None
+    if on_path:
+        return Path(on_path)
+    if sys.platform == "darwin":
+        for folder in MAC_TOOL_FOLDERS:
+            candidate = Path(folder) / exe
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 DEFAULT_SETTINGS: dict[str, object] = {
@@ -132,28 +159,72 @@ DEFAULT_SETTINGS: dict[str, object] = {
 }
 
 
+LISTEN_MODES = ("both", "speakers", "mic")
+
+# One request at a time reads or writes the settings: two quick changes must not undo each other.
+_SETTINGS_LOCK = threading.RLock()
+
+
+def _clean_setting(key: str, value: object) -> object:
+    """A stored or posted value in the type its default has; the default when it cannot be."""
+    default = DEFAULT_SETTINGS[key]
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else default
+    if not isinstance(value, str):
+        return default
+    if key == "listen_mode":
+        return value if value in LISTEN_MODES else default
+    return value[:500]
+
+
 def load_settings(root: Path | None = None) -> dict[str, object]:
     path = settings_file(root)
     merged = dict(DEFAULT_SETTINGS)
-    if path.is_file():
-        try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                merged.update(saved)
-        except (OSError, ValueError):
-            pass
+    with _SETTINGS_LOCK:
+        if path.is_file():
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    for key in DEFAULT_SETTINGS:
+                        if key in saved:
+                            merged[key] = _clean_setting(key, saved[key])
+            except (OSError, ValueError):
+                pass
     return merged
 
 
+def replace_patiently(new: Path, path: Path, seconds: float = 2.0) -> None:
+    """os.replace, tried again for a moment: Windows refuses it while any program has the old file open."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            os.replace(new, path)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def save_settings(updates: dict[str, object], root: Path | None = None) -> dict[str, object]:
-    current = load_settings(root)
-    for key, value in updates.items():
-        if key in DEFAULT_SETTINGS:
-            current[key] = value
+    """Change the named settings and leave the others as they are."""
     path = settings_file(root)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    with _SETTINGS_LOCK:
+        current = load_settings(root)
+        for key, value in updates.items():
+            if key in DEFAULT_SETTINGS:
+                current[key] = _clean_setting(key, value)
+        try:
+            tmp.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            replace_patiently(tmp, path)
+        except OSError as err:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError("The settings could not be saved. Check that the disk is not full, then try again."
+                               f"\n\nDetails:\n{err}") from err
     return current
 
 
@@ -181,3 +252,14 @@ def platform_tag() -> str:
     if system == "darwin":
         return "macos-arm64" if "arm" in machine else "macos-x64"
     return "linux-arm64" if "aarch64" in machine or "arm" in machine else "linux-x64"
+
+
+def library_env(binary: Path) -> dict[str, str]:
+    """The environment for a downloaded program that keeps its libraries beside itself."""
+    env = dict(os.environ)
+    folder = str(Path(binary).parent)
+    if sys.platform == "win32":
+        return env                      # Windows looks beside the program first
+    name = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+    env[name] = folder + (os.pathsep + env[name] if env.get(name) else "")
+    return env

@@ -13,7 +13,7 @@ import wave
 from pathlib import Path
 from typing import Any, Callable
 
-from . import asr, catalog, hardware
+from . import asr, catalog, runtime
 
 RATE = 16000
 FRAME = RATE // 10
@@ -22,6 +22,7 @@ SAMPLE_SECONDS = 10
 LEAST_SECONDS = 3
 SETTLE_SECONDS = 22
 CALL_SECONDS = 3
+PATIENCE = 90           # seconds without an answer before the speaker model counts as stuck
 
 
 def load_voice_samples(folder: Path) -> list[tuple[str, bytes]]:
@@ -77,7 +78,7 @@ class Diarizer:
     ):
         self.labels = bytearray()
         self.outbox: queue.Queue[bytes | None] = queue.Queue()
-        self.answered = time.monotonic()
+        self.answered = self._looked = time.monotonic()
         self.finished = threading.Event()
         self.failed = ""
         self.names: dict[int, str] = {}
@@ -87,14 +88,13 @@ class Diarizer:
         self.ahead = bytearray()
         self._on_message = on_message
         self.helper: subprocess.Popen[bytes] | None = None
+        self.lead = 0
+        self._said: collections.deque[str] = collections.deque(maxlen=8)    # the helper's last error lines
 
-        rt = hardware.detect_diarize_runtime()
-        if not rt["available"]:
-            self.give_up("PyTorch/transformers not installed (missing: " + ", ".join(rt["missing"]) + ")")
-            return
-        found = catalog.installed_files("nemotron-3-diarization", root)
-        if not found:
-            self.give_up("Nemotron 3 Diarization model is not downloaded yet")
+        found = catalog.installed_files(catalog.DIARIZE_ID, root)
+        cmd = runtime.worker_command(found["dir"], root) if found else None
+        if cmd is None:
+            self.give_up("Speaker Labels are not installed yet: add them under Setup")
             return
 
         samples = bytearray()
@@ -108,26 +108,30 @@ class Diarizer:
         self.lead = len(samples) // 320
 
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+        if getattr(sys, "frozen", False) and cmd[0] == sys.executable:
+            # The app starts itself once more, as the helper. It has taken its own library folder out of
+            # the environment (see launcher.py), so the new copy must set that up again by itself.
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
             "env": env,
         }
         if sys.platform == "win32":
             kwargs["creationflags"] = asr.CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--diarize-worker", found["dir"]]
-        else:
-            worker_script = Path(__file__).resolve().parent / "diarize_worker.py"
-            cmd = [sys.executable, str(worker_script), found["dir"]]
-        self.helper = subprocess.Popen(cmd, **kwargs)
+        try:
+            self.helper = subprocess.Popen(cmd, **kwargs)
+        except OSError as err:
+            self.give_up(f"its helper could not start: {err}")
+            return
         if samples:
             self.outbox.put(bytes(samples))
         threading.Thread(target=self._send, daemon=True).start()
         threading.Thread(target=self._receive, daemon=True).start()
+        threading.Thread(target=self._listen_for_errors, daemon=True).start()
 
     def _tell(self, message: str) -> None:
         if self._on_message:
@@ -173,6 +177,25 @@ class Diarizer:
                 pass
             self.finished.set()
 
+    def _listen_for_errors(self) -> None:
+        """Keep the helper's last words, so that "it stopped" can say why."""
+        assert self.helper is not None and self.helper.stderr is not None
+        try:
+            for raw in self.helper.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._said.append(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.helper.stderr.close()
+            except OSError:
+                pass
+
+    def _why_stopped(self) -> str:
+        return f"the speaker model stopped: {self._said[-1][:200]}" if self._said else "the speaker model stopped"
+
     def _recognise(self) -> None:
         heard = [collections.Counter(n for n in self.ahead[s:e] if n) for _, s, e in self.calls]
         own = max(
@@ -210,12 +233,22 @@ class Diarizer:
         who, count = voices.most_common(1)[0] if voices else (0, 0)
         return who if count >= 4 else 0
 
+    def _silent_for(self) -> float:
+        """Seconds since the helper's last answer, leaving out any stretch in which nobody looked:
+        the computer was asleep, and so was the helper."""
+        now = time.monotonic()
+        if now - self._looked > PATIENCE / 3:
+            self.answered = min(now, self.answered + now - self._looked)
+        self._looked = now
+        return now - self.answered
+
     def check(self, behind: int, live: bool) -> None:
         if self.failed:
             return
+        silent = self._silent_for()
         if self.finished.is_set():
-            self.give_up("the speaker model stopped")
-        elif time.monotonic() - self.answered > 90:
+            self.give_up(self._why_stopped())
+        elif silent > PATIENCE:
             self.give_up("the speaker model stopped answering")
         elif live and behind > 600 + self.lead // 10:
             self.give_up("CPU is too busy to keep up with live speaker labeling")
@@ -226,7 +259,7 @@ class Diarizer:
         self.outbox.put(None)
         if not self.failed:
             while not self.finished.wait(0.2):
-                if time.monotonic() - self.answered > 90:
+                if self._silent_for() > PATIENCE:
                     self.give_up("the speaker model stopped answering")
                     break
         if self.helper.poll() is None:

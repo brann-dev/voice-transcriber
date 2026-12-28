@@ -1,92 +1,118 @@
 # Voice Transcriber
 
-A private, local-first meeting and audio transcriber designed so anyone can use it without touching a command line.
+Writes down your meetings, on your own computer.
 
-- **Nothing joins your call** and **nothing leaves your computer**.
-- **Live meetings + drag-and-drop files:** Records your microphone and computer audio (Zoom, Teams, Google Meet, Discord, videos, podcasts) — on Windows it uses native WASAPI loopback with **no virtual audio cable required**.
-- **Switchable local speech models (Apache 2.0):**
-  - **Cohere Transcribe 2.0 (2B)** & **Cohere 2.0 Nano (450M)** — top English & call-audio accuracy, 14 languages, optional **Clean mode** (strips "um"/"uh" fillers) and language pinning.
-  - **Qwen3-ASR 1.7B** & **0.6B** — 52 languages & dialects plus custom teammate names / jargon prompting.
-- **Speaker identification (optional, CPU):** NVIDIA Nemotron 3 Diarization separates up to 8 speakers and recognizes saved teammate voices without taking GPU VRAM.
-- **Summaries your way:** One-click **Copy Transcript** / **Copy + AI Summary Prompt** (ready to paste into ChatGPT or Claude), *plus* optional 100% offline **Local Summary & Standup Notes** using a compact local model (`Qwen 3.5 4B` or `Gemma 4 E4B`) that only loads after the meeting finishes.
-- **System-tray app:** Runs quietly in the tray and opens in your browser — accidentally closing the tab never stops an active recording.
+- **Private.** Nothing joins your call and nothing you record leaves your computer. There is no account and no subscription.
+- **Meetings and files.** It listens to your microphone and to what your computer plays (Zoom, Teams, Google Meet, Discord, a video), or you drop in a recording you already have.
+- **Who said what.** Speaker labels tell the voices apart, and can learn the people you meet often.
+- **Summaries, if you want them.** Copy a transcript with a ready-made prompt into ChatGPT or Claude, or add a summary model that writes recaps and action items without the internet.
+
+## Install
+
+### Windows
+
+1. Download **VoiceTranscriber-Setup.exe** from the [latest release](https://github.com/brann-dev/voice-transcriber/releases/latest) and open it. It installs for you alone and asks for no administrator password.
+2. Windows may say **"Windows protected your PC"**, because the app is not signed by a company. Choose **More info**, then **Run anyway**.
+3. Open **Voice Transcriber** from the Start menu. It opens as a page in your browser and keeps running next to the clock (the blue microphone), so closing the page never stops a recording.
+
+### Linux
+
+Download **VoiceTranscriber-linux-x64.tar.gz** from the [latest release](https://github.com/brann-dev/voice-transcriber/releases/latest), unpack it and run `voice-transcriber` in the folder. Recording a live meeting needs `parecord`, which comes with PulseAudio and PipeWire (`pulseaudio-utils` or `libpulse`).
+
+### Mac (experimental)
+
+The Mac build is new and has had little use. Download **VoiceTranscriber-macos-arm64.zip** (Apple Silicon only), unpack it, then right-click the app and choose **Open** the first time, since it is not signed with an Apple developer account. Two things a Mac needs that the app cannot fetch itself:
+
+- [FFmpeg](https://formulae.brew.sh/formula/ffmpeg) (`brew install ffmpeg`), for the microphone and for recordings you drop in.
+- A helper such as [BlackHole](https://existential.audio/blackhole/) to record what the Mac itself plays. Without one, choose **My microphone only** on the Record page.
+
+## First start
+
+The app opens on **Setup**. Press **Download & install** under *Quick setup*: it looks at your computer, picks what suits it and fetches everything in one go.
+
+| What | Why | Download |
+| --- | --- | --- |
+| The engine | Runs the models, on your graphics card when you have one | 30 MB to 800 MB (largest with an NVIDIA card on Windows) |
+| Audio and video file support | Reads MP3, M4A, MP4 and other recordings | 70 MB to 210 MB |
+| A speech model | Turns speech into text | 0.5 GB on a laptop, 2.3 GB with a graphics card |
+| Speaker labels | Tells you who said each line | 0.7 GB |
+| A summary model (optional) | Recaps and action items, offline | 3 GB |
+
+Everything is downloaded once, from GitHub and Hugging Face, and kept on your computer. After that the app works without the internet.
+
+On Windows, setup may ask once for permission to add a free Microsoft component (the Visual C++ runtime, about 25 MB, fetched from Microsoft) that the engine is built on and that some new computers do not have yet. Choose **Yes**.
+
+## Use
+
+- **Record a meeting:** open **Record & Files** and start the recording. Wear headphones, so that your microphone does not also pick up the other people from your speakers. Stop when the meeting is over; the transcript is saved as you go.
+- **A recording you already have:** drop the file on the page.
+- **Names:** in **Transcripts**, rename *Speaker 1* to the person's name. With *Keep the audio clips* ticked for that meeting you can also save their voice, and they are named by themselves next time.
+- **Summaries:** open a transcript and press **Write a summary** or **Write status notes**, or press **Copy with AI prompt** and paste it into the assistant you already use.
+- **Quit:** closing the browser page leaves the app running. To stop it, use **Quit** under **Settings** or in the menu of the blue microphone next to the clock.
+
+### Which speech model?
+
+Quick setup picks one for you. To choose yourself, open **Choose models yourself** under Setup.
+
+| Model | Good for | Languages | Download |
+| --- | --- | --- | --- |
+| Cohere Transcribe 2.0 | The most accurate, with a mode that leaves out "um" and "uh". Wants a graphics card with 4 GB or more | 14 | 2.3 GB |
+| Cohere Transcribe 2.0 Nano | Laptops without a graphics card | 14 | 0.5 GB |
+| Qwen3-ASR 1.7B | Other languages, and spelling hints for names and jargon. Wants a graphics card with 4 GB or more | 52 | 2.5 GB |
+| Qwen3-ASR 0.6B | The same on a laptop | 52 | 1.0 GB |
+
+## Where your things are
+
+Transcripts are plain text files (Markdown) that any editor opens. **Settings** has a button that opens their folder.
+
+- **Windows:** `%LOCALAPPDATA%\VoiceTranscriber\`
+- **Mac:** `~/Library/Application Support/VoiceTranscriber/`
+- **Linux:** `~/.local/share/voice-transcriber/`
+
+Uninstalling the app leaves this folder alone, so your transcripts stay. Delete the folder yourself to remove the downloaded models (several gigabytes) and everything else.
+
+## If something does not work
+
+- **Setup stops because a server could not be reached, or a download keeps getting interrupted:** press **Try again**. Downloads carry on from where they stopped, also after the app was closed.
+- **"The engine cannot start on this computer":** under Setup, open **Choose models yourself** and press **Reinstall / Update** at step 1. Installing the updates Windows offers and the newest graphics driver also helps.
+- **A model "does not fit in the memory that is free right now":** another program is using the graphics card or the memory. Close games and other heavy programs, or switch to a lighter speech model under Setup.
+- **The other people stop appearing in the transcript after you switched headphones or speakers:** stop the recording and start it again, so that it follows the new ones.
+- **Nothing is written down from the microphone:** check that it is not muted and that the right one is chosen on the Record page. The level bars there move when sound arrives.
+- **Any error:** the message has **Details** to open. Copy what it says when you ask for help.
 
 ---
 
-## Easiest install (Windows — no command line)
+## For developers
 
-1. Push this repo to GitHub and trigger the **Test & Build Installers** workflow (or push a `v0.1.0` tag) — GitHub Actions automatically builds **`VoiceTranscriber-Setup.exe`** with zero Windows setup needed on your side.
-2. Send `VoiceTranscriber-Setup.exe` to whoever wants to use it.
-3. They double-click the installer (installs per-user, no admin prompt), open **Voice Transcriber** from the Start Menu, and click **Models & Setup**:
-   - Click **Install llama.cpp** (auto-picks NVIDIA CUDA if they have an NVIDIA card, or Vulkan/CPU otherwise).
-   - Click **Install FFmpeg** (for dragging in MP3/MP4/M4A files).
-   - Click **Download** on the **Recommended** speech model (**Cohere Transcribe 2.0** on NVIDIA ≥6 GB, or **Cohere 2.0 Nano** on lighter laptops), and optionally Speaker ID and a Local Summary model.
-4. Go to **Record & Files**, wear headphones, and click **Start Meeting Recording**.
-
----
-
-## Running from source (Windows, macOS, or Linux)
-
-Requires Python 3.11+ (the pre-built UI is already bundled in `transcriber/static/`, so Node is only needed if you edit the UI):
+The backend is plain Python (3.11 or newer, standard library only) and serves a React page on `127.0.0.1`; the models run in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which the app downloads. The built page is checked in under `transcriber/static/`, so Node is only needed to change the UI.
 
 ```bash
-# Linux / macOS
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-base.txt
-# Optional: speaker identification (Nemotron 3 Diarization on CPU)
-# pip install -r requirements-diarize.txt
-python3 launcher.py
+python3 launcher.py --no-tray        # http://127.0.0.1:9965, Ctrl+C to stop
+python3 -m unittest discover -s tests
 ```
 
-```powershell
-# Windows (PowerShell)
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements-windows.txt
-# Optional: speaker identification
-# pip install --index-url https://download.pytorch.org/whl/cpu torch
-# pip install numpy transformers
-python launcher.py
-```
+The tray icon needs `pip install -r requirements-base.txt` (on Windows `requirements-windows.txt`, which also brings the recording of what the computer plays). Speaker labels need nothing installed by hand: the app builds its own Python environment for them with [uv](https://docs.astral.sh/uv/) when they are added under Setup.
 
-### Editing the React UI
+| Setting | What it does |
+| --- | --- |
+| `--data-dir FOLDER` or `VT_DATA_DIR` | Another folder for transcripts, models and settings |
+| `--port N` | Another port. A second start on the same data folder opens the running copy instead |
+| `VT_LLAMA_SERVER`, `VT_FFMPEG` | Use a `llama-server` or `ffmpeg` you already have |
+| `VT_STATIC_DIR` | Serve another build of the page |
+| `VT_ASSUME_NO_VC_RUNTIME=1` | Windows: act as if Microsoft's Visual C++ runtime were missing, to try the step that fetches it |
+
+### The page
 
 ```bash
 cd ui
-npm install
-npm run dev      # live dev UI at http://127.0.0.1:5173 (proxies /api to :9965)
-npm run build    # rebuilds transcriber/static/
-npm test         # runs Vitest unit tests
+npm ci
+npm run dev                       # http://127.0.0.1:5173, talks to the app on port 9965
+npm run typecheck && npm test
+npm run build                     # writes transcriber/static/
 ```
 
-### Building the Windows installer locally
+### Building and releasing
 
-On a Windows machine with Python 3.12+, Node 22+, and [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+`packaging\build-windows.ps1` builds `dist\installer\VoiceTranscriber-Setup.exe` on Windows (Python 3.12, Node 22 and [Inno Setup 6](https://jrsoftware.org/isinfo.php)). With `-IncludeDiarize` the installer carries PyTorch for speaker labels itself instead of fetching it later.
 
-```powershell
-.\packaging\build-windows.ps1 -IncludeDiarize
-```
-
-Outputs `dist\installer\VoiceTranscriber-Setup.exe`.
-
----
-
-## Where your data lives
-
-Everything stays in one local folder (click **Settings → Open Transcripts Folder** inside the app):
-
-- **Windows:** `%LOCALAPPDATA%\VoiceTranscriber\`
-- **macOS:** `~/Library/Application Support/VoiceTranscriber/`
-- **Linux:** `~/.local/share/voice-transcriber/`
-
-Override anytime with `VT_DATA_DIR=/path/to/folder` (or `VT_LLAMA_SERVER` / `VT_FFMPEG` to point at existing binaries).
-
----
-
-## Tests
-
-```bash
-python3 -m unittest discover -s tests -v
-cd ui && npm run typecheck && npm test
-```
+A tag `vX.Y.Z` makes GitHub Actions build the Windows installer, the Mac app and the Linux bundle and publish them as a release. Before that, each build is used the way a new user would use it, by `packaging/smoke_test.py`: set up from nothing with real downloads, a short recording written down with speaker labels, quit. A release is only published when that worked on Windows and Linux. The version is the one line in `transcriber/__init__.py` (and `pyproject.toml`).

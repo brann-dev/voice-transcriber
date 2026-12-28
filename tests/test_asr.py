@@ -8,6 +8,7 @@ import os
 import struct
 import tempfile
 import threading
+import sys
 import unittest
 import wave
 from pathlib import Path
@@ -87,9 +88,11 @@ class TestASR(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    @unittest.skipIf(sys.platform == "win32", "the stand-in engine is a script, which Windows cannot start")
     def test_asr_server_lifecycle_chunking_and_crash_recovery(self):
         fake = """#!/usr/bin/env python3
-import http.server, json, sys
+import http.server, json, socketserver, sys
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 port = int(sys.argv[sys.argv.index("--port") + 1])
 n = 0
 class H(http.server.BaseHTTPRequestHandler):
