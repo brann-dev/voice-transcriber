@@ -65,12 +65,13 @@ def detect_nvidia_gpus() -> list[dict[str, Any]]:
                 break
     if not exe:
         return []
+    kwargs: dict[str, Any] = {"text": True, "stderr": subprocess.DEVNULL, "timeout": 5}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     try:
         out = subprocess.check_output(
             [exe, "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
+            **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
         return []

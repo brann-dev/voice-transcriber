@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import asr, catalog, hardware, paths
+from . import asr, catalog, paths
 
 READER_SYSTEM = (
     "You write up meeting transcripts. The transcript was made by a machine and may have small mistakes: "
@@ -94,8 +94,6 @@ def generate_section(
         model_file = Path(found["model_file"])
 
     port = asr._free_port()
-    hw = hardware.detect_hardware(root)
-    ngl = "all" if hw["backend"] in ("cuda", "metal") else "0"
     cmd = [
         str(srv_bin),
         "-m", str(model_file),
@@ -103,7 +101,7 @@ def generate_section(
         "--port", str(port),
         "-np", "1",
         "-c", "16384",
-        "-ngl", ngl,
+        "-ngl", "auto",
     ]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,

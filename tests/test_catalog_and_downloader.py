@@ -75,6 +75,9 @@ class TestCatalogAndDownloader(unittest.TestCase):
         self.assertEqual([a["name"] for a in linux], ["llama-b9999-bin-ubuntu-x64.tar.gz"])
 
     def test_safe_extract_rejects_path_traversal(self):
+        import io
+        import tarfile
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bad_zip = root / "evil.zip"
@@ -84,6 +87,34 @@ class TestCatalogAndDownloader(unittest.TestCase):
             out.mkdir()
             with self.assertRaises(RuntimeError):
                 downloader._safe_extract_archive(bad_zip, out)
+
+            # Safe relative SONAME symlink in .tar.gz succeeds
+            good_tar = root / "good.tar.gz"
+            with tarfile.open(good_tar, "w:gz") as tf:
+                data = b"elf-lib"
+                info = tarfile.TarInfo("build/libllama.so.0.1")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+                sym = tarfile.TarInfo("build/libllama.so.0")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "libllama.so.0.1"
+                tf.addfile(sym)
+            good_out = root / "good_out"
+            good_out.mkdir()
+            downloader._safe_extract_archive(good_tar, good_out)
+            self.assertTrue((good_out / "build/libllama.so.0").is_symlink())
+
+            # Escaping symlink in .tar.gz is rejected
+            bad_tar = root / "bad.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                sym = tarfile.TarInfo("build/evil.so")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "../../../../etc/passwd"
+                tf.addfile(sym)
+            bad_out = root / "bad_out"
+            bad_out.mkdir()
+            with self.assertRaises(RuntimeError):
+                downloader._safe_extract_archive(bad_tar, bad_out)
 
     def test_download_file_streams_and_resumes(self):
         payload = b"0123456789" * 1000

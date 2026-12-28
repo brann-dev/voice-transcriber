@@ -14,7 +14,11 @@ Set-Location $Root
 
 Write-Host "==> Building React UI..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "ui")
-npm ci --no-audit --no-fund
+if (Test-Path "package-lock.json") {
+    npm ci --no-audit --no-fund
+} else {
+    npm install --no-audit --no-fund
+}
 npm run typecheck
 npm test
 npm run build
@@ -36,16 +40,29 @@ if ($IncludeDiarize) {
 }
 
 Write-Host "==> Bundling VoiceTranscriber.exe with PyInstaller..." -ForegroundColor Cyan
-& $Py -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --noconsole `
-    --name VoiceTranscriber `
-    --add-data "transcriber/static;transcriber/static" `
-    --add-data "transcriber/diarize_worker.py;transcriber" `
-    --hidden-import pyaudiowpatch `
-    --hidden-import pystray `
-    launcher.py
+$PyInstallerArgs = @(
+    "-m", "PyInstaller",
+    "--noconfirm",
+    "--clean",
+    "--noconsole",
+    "--name", "VoiceTranscriber",
+    "--add-data", "transcriber/static;transcriber/static",
+    "--add-data", "transcriber/diarize_worker.py;transcriber",
+    "--hidden-import", "pyaudiowpatch",
+    "--hidden-import", "pystray",
+    "--hidden-import", "transcriber.diarize_worker"
+)
+if ($IncludeDiarize) {
+    $PyInstallerArgs += @(
+        "--copy-metadata", "torch",
+        "--copy-metadata", "transformers",
+        "--copy-metadata", "safetensors",
+        "--copy-metadata", "huggingface_hub",
+        "--copy-metadata", "tokenizers"
+    )
+}
+$PyInstallerArgs += "launcher.py"
+& $Py @PyInstallerArgs
 
 $Iscc = Get-Command iscc -ErrorAction SilentlyContinue
 if (-not $Iscc) {

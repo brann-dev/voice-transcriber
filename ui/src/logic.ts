@@ -1,4 +1,4 @@
-import type { ModelItem, OpenedMeeting, TranscriptLine } from './types'
+import type { HardwareInfo, ModelItem, OpenedMeeting, TranscriptLine } from './types'
 
 export const COHERE_LANGUAGES: readonly (readonly [string, string])[] = [
   ['', 'Auto-detect language'],
@@ -72,4 +72,25 @@ export function firstInstalledModel(catalog: ModelItem[], kind: ModelItem['kind'
   if (catalog.some((m) => m.id === preferred && m.kind === kind && m.installed)) return preferred
   const found = catalog.find((m) => m.kind === kind && m.installed)
   return found ? found.id : preferred
+}
+
+export type SetupStep = 1 | 2 | 3 | 4
+
+export function initialSetupStep(catalog: ModelItem[], hw: Pick<HardwareInfo, 'llama_server' | 'diarize_runtime'>): SetupStep {
+  if (!hw.llama_server) return 1
+  if (!catalog.some((m) => m.kind === 'asr' && m.installed)) return 2
+  if (hw.diarize_runtime.available && !catalog.some((m) => m.kind === 'diarize' && m.installed)) return 3
+  return 2
+}
+
+export function friendlyHardwareSummary(hw: Pick<HardwareInfo, 'os' | 'backend' | 'gpu_label' | 'tier'>): string {
+  if (hw.backend === 'cuda') {
+    return hw.tier === 'gpu_full'
+      ? `${hw.gpu_label} — great for the full high-accuracy models`
+      : `${hw.gpu_label} — best paired with the fast Nano speech model`
+  }
+  if (hw.backend === 'metal') {
+    return `${hw.gpu_label} — hardware accelerated`
+  }
+  return `${hw.os} (standard graphics/CPU) — we recommend the fast, lightweight Nano model`
 }

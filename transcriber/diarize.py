@@ -107,7 +107,6 @@ class Diarizer:
             samples += bytes(SETTLE_SECONDS * RATE * 2 if hearing is self.spans else -len(samples) % (FRAME * 2))
         self.lead = len(samples) // 320
 
-        worker_script = Path(__file__).resolve().parent / "diarize_worker.py"
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
@@ -119,7 +118,12 @@ class Diarizer:
             kwargs["creationflags"] = asr.CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
-        self.helper = subprocess.Popen([sys.executable, str(worker_script), found["dir"]], **kwargs)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--diarize-worker", found["dir"]]
+        else:
+            worker_script = Path(__file__).resolve().parent / "diarize_worker.py"
+            cmd = [sys.executable, str(worker_script), found["dir"]]
+        self.helper = subprocess.Popen(cmd, **kwargs)
         if samples:
             self.outbox.put(bytes(samples))
         threading.Thread(target=self._send, daemon=True).start()
@@ -149,19 +153,25 @@ class Diarizer:
 
     def _receive(self) -> None:
         assert self.helper is not None and self.helper.stdout is not None
-        for line in self.helper.stdout:
-            self.answered = time.monotonic()
-            stripped = line.strip()
-            if stripped.isdigit():
-                heard = bytes(digit - 48 for digit in stripped)
-                if len(self.ahead) < self.lead:
-                    take = self.lead - len(self.ahead)
-                    self.ahead.extend(heard[:take])
-                    heard = heard[take:]
-                    if len(self.ahead) == self.lead:
-                        self._recognise()
-                self.labels.extend(heard)
-        self.finished.set()
+        try:
+            for line in self.helper.stdout:
+                self.answered = time.monotonic()
+                stripped = line.strip()
+                if stripped.isdigit():
+                    heard = bytes(digit - 48 for digit in stripped)
+                    if len(self.ahead) < self.lead:
+                        take = self.lead - len(self.ahead)
+                        self.ahead.extend(heard[:take])
+                        heard = heard[take:]
+                        if len(self.ahead) == self.lead:
+                            self._recognise()
+                    self.labels.extend(heard)
+        finally:
+            try:
+                self.helper.stdout.close()
+            except OSError:
+                pass
+            self.finished.set()
 
     def _recognise(self) -> None:
         heard = [collections.Counter(n for n in self.ahead[s:e] if n) for _, s, e in self.calls]
@@ -211,16 +221,21 @@ class Diarizer:
             self.give_up("CPU is too busy to keep up with live speaker labeling")
 
     def finish(self) -> None:
-        if self.failed or self.helper is None:
+        if self.helper is None:
             return
         self.outbox.put(None)
-        while not self.finished.wait(0.2):
-            if time.monotonic() - self.answered > 90:
-                self.give_up("the speaker model stopped answering")
-                break
+        if not self.failed:
+            while not self.finished.wait(0.2):
+                if time.monotonic() - self.answered > 90:
+                    self.give_up("the speaker model stopped answering")
+                    break
         if self.helper.poll() is None:
             try:
                 self.helper.terminate()
                 self.helper.wait(timeout=3)
             except (subprocess.TimeoutExpired, OSError):
-                self.helper.kill()
+                try:
+                    self.helper.kill()
+                    self.helper.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass

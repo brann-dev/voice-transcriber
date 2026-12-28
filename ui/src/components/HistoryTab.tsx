@@ -35,6 +35,7 @@ export function HistoryTab({ state, initialFile, onRefresh, onGoSetup }: Props) 
 
   const llmModels = state.catalog.filter((m) => m.kind === 'llm')
   const installedLlms = llmModels.filter((m) => m.installed)
+  const installedLlmKey = installedLlms.map((m) => m.id).join(',')
   const [llmModel, setLlmModel] = useState(() => firstInstalledModel(state.catalog, 'llm', state.settings.llm_model))
 
   useEffect(() => {
@@ -42,14 +43,25 @@ export function HistoryTab({ state, initialFile, onRefresh, onGoSetup }: Props) 
   }, [initialFile])
 
   useEffect(() => {
+    if (!installedLlms.some((m) => m.id === llmModel) && installedLlms.length > 0) {
+      setLlmModel(installedLlms[0].id)
+    }
+  }, [installedLlmKey])
+
+  useEffect(() => {
     let active = true
     if (!query.trim()) {
       setFiltered(state.meetings)
       return
     }
-    void api.meetings(query).then((rows) => {
-      if (active) setFiltered(rows)
-    })
+    void api
+      .meetings(query)
+      .then((rows) => {
+        if (active) setFiltered(rows)
+      })
+      .catch(() => {
+        /* ignore transient poll error */
+      })
     return () => {
       active = false
     }
@@ -129,10 +141,12 @@ export function HistoryTab({ state, initialFile, onRefresh, onGoSetup }: Props) 
     if (!opened) return
     if (!window.confirm(`Delete "${opened.title}" and any kept audio clips?`)) return
     setErr('')
+    const deleting = opened.file
     try {
-      await api.deleteMeeting(opened.file)
+      await api.deleteMeeting(deleting)
+      const next = state.meetings.find((m) => m.file !== deleting)?.file || ''
       setOpened(null)
-      setSelectedFile('')
+      setSelectedFile(next)
       await onRefresh()
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Could not delete transcript.')
@@ -140,7 +154,7 @@ export function HistoryTab({ state, initialFile, onRefresh, onGoSetup }: Props) 
   }
 
   return (
-    <div className="grid-2" style={{ gridTemplateColumns: 'minmax(260px, 320px) 1fr', alignItems: 'start' }}>
+    <div className="history-grid">
       <div className="card">
         <h2>Past Transcripts</h2>
         <div className="field">
@@ -232,9 +246,9 @@ export function HistoryTab({ state, initialFile, onRefresh, onGoSetup }: Props) 
               </div>
             ) : (
               <div className="row">
-                <span className="hint">No local summary model installed yet — use Copy above or install a compact 4B model.</span>
+                <span className="hint">No offline summary writer installed yet — use Copy above or download one in Setup.</span>
                 <button className="btn" onClick={onGoSetup}>
-                  Install Local Summary Model
+                  Open Setup
                 </button>
               </div>
             )}

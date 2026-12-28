@@ -27,6 +27,7 @@ class TestASR(unittest.TestCase):
 
     def test_split_pcm_chunks_and_wav_encoding(self):
         rate = asr.RATE
+        self.assertEqual(asr.split_pcm_chunks(b"\x00\x00" * 511, rate=rate), [])
         loud = struct.pack("<h", 5000) * rate
         quiet = struct.pack("<h", 0) * (rate // 10 * 3)
         pcm = loud * 25 + quiet + loud * 24 + struct.pack("<h", 5000) * (rate // 10 * 7)

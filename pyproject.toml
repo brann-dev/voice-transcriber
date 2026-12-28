@@ -17,7 +17,7 @@ tray = [
   "Pillow>=10.4.0",
 ]
 windows = [
-  "PyAudioWPatch>=0.2.12.6",
+  "PyAudioWPatch>=0.2.12.9",
   "pystray>=0.19.5",
   "Pillow>=10.4.0",
 ]
@@ -32,6 +32,9 @@ build = [
 
 [project.scripts]
 voice-transcriber = "launcher:main"
+
+[tool.setuptools]
+py-modules = ["launcher"]
 
 [tool.setuptools.packages.find]
 include = ["transcriber*"]

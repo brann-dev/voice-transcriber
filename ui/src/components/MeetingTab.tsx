@@ -31,12 +31,23 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
   const [dragOver, setDragOver] = useState(false)
+  const [dismissedId, setDismissedId] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const fileInputRef = useRef<HTMLInputElement>(null)
   const transcriptRef = useRef<HTMLDivElement>(null)
 
   const selectedSpec = asrModels.find((m) => m.id === asrModel) || asrModels[0]
+  const selectedReady = Boolean(state.hardware.llama_server) && Boolean(selectedSpec?.installed)
+  const fileReady = selectedReady && Boolean(state.hardware.ffmpeg)
   const diarizeModelInstalled = state.catalog.some((m) => m.kind === 'diarize' && m.installed)
+  const installedAsrKey = asrModels.filter((m) => m.installed).map((m) => m.id).join(',')
+
+  useEffect(() => {
+    if (!selectedSpec?.installed) {
+      const fallback = firstInstalledModel(state.catalog, 'asr', asrModel)
+      if (fallback !== asrModel) setAsrModel(fallback)
+    }
+  }, [installedAsrKey])
 
   useEffect(() => {
     if (!isRunning) return
@@ -106,7 +117,7 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
   function onDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault()
     setDragOver(false)
-    if (isRunning || !ready) return
+    if (isRunning || !fileReady) return
     const file = e.dataTransfer.files?.[0] || null
     void handleFile(file)
   }
@@ -133,20 +144,20 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
       {!ready ? (
         <div className="banner warn">
           <div>
-            <strong>Quick setup needed before your first meeting.</strong>
+            <strong>Finish quick setup before your first recording.</strong>
             <div className="hint">
-              Install {!state.hardware.llama_server ? 'llama.cpp server and ' : ''}at least one speech model (one click, takes a couple of minutes).
+              A guided 2-minute setup installs {!state.hardware.llama_server ? 'the offline speech engine and ' : ''}a speech model on your computer.
             </div>
           </div>
           <button className="btn primary" onClick={onGoSetup}>
-            Open Models & Setup
+            Continue Setup
           </button>
         </div>
       ) : null}
 
       {err ? <div className="banner error">{err}</div> : null}
 
-      {live && (isRunning || live.lines.length > 0 || live.error) ? (
+      {live && (isRunning || (live.id !== dismissedId && (live.phase === 'done' || live.phase === 'error'))) ? (
         <div className="card">
           <div className="row" style={{ justifyContent: 'space-between' }}>
             <div className="row">
@@ -167,11 +178,18 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
                 <button className="btn danger large" disabled={Boolean(busy) || live.phase === 'stopping'} onClick={stopLive}>
                   {live.phase === 'stopping' ? 'Finishing…' : 'Stop Recording'}
                 </button>
-              ) : live.file ? (
-                <button className="btn primary" onClick={() => onOpenTranscript(live.file)}>
-                  Open & Summarize Transcript
-                </button>
-              ) : null}
+              ) : (
+                <>
+                  {live.file ? (
+                    <button className="btn primary" onClick={() => onOpenTranscript(live.file)}>
+                      Open &amp; Summarize Transcript
+                    </button>
+                  ) : null}
+                  <button className="btn" onClick={() => setDismissedId(live.id)}>
+                    Dismiss
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -207,6 +225,8 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
             </div>
           ) : isRunning ? (
             <p className="hint">Lines will appear here automatically at each pause or speaker change.</p>
+          ) : live.phase === 'done' ? (
+            <p className="hint">No speech was detected in this recording.</p>
           ) : null}
         </div>
       ) : null}
@@ -220,36 +240,52 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
             </p>
             <button
               className="btn primary large"
-              disabled={!ready || isRunning || Boolean(busy)}
+              disabled={!selectedReady || isRunning || Boolean(busy)}
               onClick={startLive}
               style={{ marginTop: 8 }}
             >
               {busy || 'Start Meeting Recording'}
             </button>
+            {ready && !selectedReady && selectedSpec ? (
+              <p className="hint" style={{ marginTop: 8 }}>
+                {selectedSpec.name} isn&apos;t downloaded yet.{' '}
+                <button type="button" className="btn" style={{ padding: '3px 9px', fontSize: '0.82rem' }} onClick={onGoSetup}>
+                  Download in Setup
+                </button>
+              </p>
+            ) : null}
           </div>
 
           <div>
             <h2>Or drop an audio / video file</h2>
             <div
-              className={dragOver ? 'dropzone over' : 'dropzone'}
+              className={`dropzone${dragOver ? ' over' : ''}${isRunning || !fileReady ? ' disabled' : ''}`}
               onDragOver={(e) => {
                 e.preventDefault()
-                setDragOver(true)
+                if (!isRunning && fileReady) setDragOver(true)
               }}
               onDragLeave={() => setDragOver(false)}
               onDrop={onDrop}
-              onClick={() => !isRunning && ready && fileInputRef.current?.click()}
+              onClick={() => !isRunning && fileReady && fileInputRef.current?.click()}
             >
               <strong>Drag &amp; drop a recording here</strong>
               <div className="hint">MP3, WAV, M4A, MP4, MKV, OGG, FLAC, WebM — or click to browse</div>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".wav,.mp3,.m4a,.mp4,.mkv,.mov,.ogg,.opus,.flac,.webm,.aac"
+                accept=".wav,.mp3,.m4a,.mp4,.mkv,.mov,.ogg,.opus,.flac,.webm,.aac,.wma"
                 style={{ display: 'none' }}
                 onChange={(e) => void handleFile(e.target.files?.[0] || null)}
               />
             </div>
+            {!state.hardware.ffmpeg ? (
+              <p className="hint" style={{ marginTop: 8 }}>
+                File support (FFmpeg) is needed for MP3/MP4 recordings.{' '}
+                <button type="button" className="btn" style={{ padding: '3px 9px', fontSize: '0.82rem' }} onClick={onGoSetup}>
+                  Install in Setup
+                </button>
+              </p>
+            ) : null}
           </div>
         </div>
       </div>
@@ -286,7 +322,7 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
 
             {selectedSpec?.family === 'cohere' ? (
               <div className="field">
-                <label htmlFor="lang-select">Language (pinning English stops coughs from hallucinating other scripts)</label>
+                <label htmlFor="lang-select">Meeting language (pick English if your calls are in English for best accuracy)</label>
                 <select id="lang-select" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={isRunning}>
                   {COHERE_LANGUAGES.map(([code, label]) => (
                     <option key={code} value={code}>
@@ -330,9 +366,11 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
             <label className="check">
               <input type="checkbox" checked={diarize} onChange={(e) => setDiarize(e.target.checked)} disabled={isRunning} />
               <span>
-                <strong>Identify speakers</strong> (Speaker 1, Speaker 2, + {state.voices.length} saved{' '}
+                <strong>Tell different speakers apart</strong> (Speaker 1, Speaker 2, + {state.voices.length} saved{' '}
                 {state.voices.length === 1 ? 'voice' : 'voices'})
-                {!diarizeModelInstalled ? <div className="hint">Install Nemotron 3 Diarization in Models &amp; Setup to enable.</div> : null}
+                {!diarizeModelInstalled ? (
+                  <div className="hint">Optional — download Speaker Labels in Setup to separate multiple voices (otherwise others show as &ldquo;Them&rdquo;).</div>
+                ) : null}
               </span>
             </label>
 
@@ -362,7 +400,7 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
               </select>
             </div>
             <div className="field">
-              <label htmlFor="spk-dev">Meeting audio (speakers loopback)</label>
+              <label htmlFor="spk-dev">Computer audio (what you hear in headphones/speakers)</label>
               <select id="spk-dev" value={speakerDevice} onChange={(e) => setSpeakerDevice(e.target.value)} disabled={isRunning}>
                 <option value="">Default speakers</option>
                 {state.devices.speakers.map((d) => (

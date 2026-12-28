@@ -21,7 +21,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from . import catalog, hardware, paths
+from . import catalog, paths
 
 RATE = 16000
 MAX_CHUNK_SECONDS = 28
@@ -63,7 +63,7 @@ def split_pcm_chunks(
     """Split raw 16-bit mono PCM into <=max_seconds chunks at the quietest 0.1 s window."""
     sample_bytes = 2
     n_samples = len(pcm) // sample_bytes
-    if n_samples == 0:
+    if n_samples < 512:   # below n_fft=512 (~32 ms): holds no speech
         return []
     chunk_samples = int(max_seconds * rate)
     if n_samples <= chunk_samples:
@@ -82,7 +82,7 @@ def split_pcm_chunks(
         split = (s0 + s1) // 2
         if s1 - s0 > win:
             min_energy = float("inf")
-            for pos in range(s0, s1 - win, win):
+            for pos in range(s0, s1 - win + 1, win):
                 window = struct.unpack_from(f"<{win}h", pcm, pos * sample_bytes)
                 energy = sum(sample * sample for sample in window)
                 if energy < min_energy:
@@ -265,15 +265,13 @@ class ASRServer:
             self.port = _free_port()
         self._stderr_tail.clear()
 
-        hw = hardware.detect_hardware(self.root)
-        ngl = "all" if hw["backend"] in ("cuda", "metal") else "0"
         cmd = [
             str(self.binary),
             "-m", str(self.model_file),
             "--host", "127.0.0.1",
             "--port", str(self.port),
             "-np", "1",
-            "-ngl", ngl,
+            "-ngl", "auto",
         ]
         if self.mmproj_file:
             cmd += ["--mmproj", str(self.mmproj_file)]
@@ -294,7 +292,11 @@ class ASRServer:
             atexit.register(self.close)
             self._registered = True
         threading.Thread(target=self._drain_stderr, args=(self.proc.stderr,), daemon=True).start()
-        self._wait_ready()
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def _wait_ready(self) -> None:

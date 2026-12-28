@@ -53,7 +53,8 @@ export const api = {
   deleteModel: (model_id: string) => req('/api/models/delete', { model_id }),
   installRuntime: (runtime: 'llama-server' | 'ffmpeg') => req('/api/runtime/install', { runtime }),
   cancelDownload: () => req('/api/download/cancel', {}),
-  saveSettings: (updates: Partial<AppSettings> & { notes_prompt?: string }) => req('/api/settings', updates),
+  saveSettings: (updates: Partial<AppSettings> & { notes_prompt?: string }) =>
+    req<{ settings: AppSettings; notes_prompt: string }>('/api/settings', updates),
   deleteVoice: (name: string) => req<{ voices: string[] }>('/api/voices/delete', { name }),
   openFolder: (which: 'meetings' | 'models') => req<{ opened: boolean; path: string }>('/api/open-folder', { which }),
 }

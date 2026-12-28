@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 import { HistoryTab } from './components/HistoryTab'
 import { MeetingTab } from './components/MeetingTab'
@@ -12,14 +12,35 @@ export function App() {
   const [error, setError] = useState('')
   const [tab, setTab] = useState<TabId>('record')
   const [openFile, setOpenFile] = useState('')
+  const didInitialRouteRef = useRef(false)
+  const inFlightRef = useRef(false)
+  const pendingRef = useRef(false)
 
   const refresh = useCallback(async () => {
+    if (inFlightRef.current) {
+      pendingRef.current = true
+      return
+    }
+    inFlightRef.current = true
     try {
-      const next = await api.state()
-      setState(next)
-      setError('')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Cannot reach Voice Transcriber backend.')
+      do {
+        pendingRef.current = false
+        try {
+          const next = await api.state()
+          setState(next)
+          if (!didInitialRouteRef.current) {
+            didInitialRouteRef.current = true
+            if (!hasReadyAsr(next.catalog, next.hardware.llama_server)) {
+              setTab('setup')
+            }
+          }
+          setError('')
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Cannot reach Voice Transcriber backend.')
+        }
+      } while (pendingRef.current)
+    } finally {
+      inFlightRef.current = false
     }
   }, [])
 
@@ -61,7 +82,7 @@ export function App() {
             Transcripts {state?.meetings.length ? `(${state.meetings.length})` : ''}
           </button>
           <button className={tab === 'setup' ? 'tab active' : 'tab'} onClick={() => setTab('setup')}>
-            Models & Setup {!setupReady ? '•' : ''}
+            {!setupReady ? 'Setup •' : 'Setup & Models'}
           </button>
           <button className={tab === 'settings' ? 'tab active' : 'tab'} onClick={() => setTab('settings')}>
             Settings
@@ -91,7 +112,7 @@ export function App() {
               onGoSetup={() => setTab('setup')}
             />
           ) : null}
-          {tab === 'setup' ? <SetupTab state={state} onRefresh={refresh} /> : null}
+          {tab === 'setup' ? <SetupTab state={state} onRefresh={refresh} onFinish={() => setTab('record')} /> : null}
           {tab === 'settings' ? <SettingsTab state={state} onRefresh={refresh} /> : null}
         </>
       )}

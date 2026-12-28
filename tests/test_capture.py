@@ -23,6 +23,18 @@ class TestCapture(unittest.TestCase):
         mono.frombytes(out)
         self.assertGreater(max(abs(s) for s in mono), 8000)
 
+    def test_downsample_8ch_surround_48k_to_mono_16k(self):
+        frames = 4800
+        surround = array.array("h")
+        for i in range(frames):
+            val = int(10000 * math.sin(2 * math.pi * 440 * i / 48000))
+            surround.extend([val, val, 0, 0, 0, 0, 0, 0])
+        out = capture.downsample_to_16k_mono(surround.tobytes(), src_rate=48000, channels=8)
+        self.assertEqual(len(out), 1600 * 2)
+        mono = array.array("h")
+        mono.frombytes(out)
+        self.assertGreater(max(abs(s) for s in mono), 1500)
+
     def test_parse_pactl_sources(self):
         sample = (
             "41\talsa_output.pci-0000_00_1f.analog-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tIDLE\n"

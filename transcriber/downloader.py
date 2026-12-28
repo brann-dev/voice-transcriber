@@ -153,7 +153,14 @@ def _safe_extract_archive(archive: Path, dest: Path) -> None:
                 target = (dest / member.name).resolve()
                 if target != dest_resolved and dest_resolved not in target.parents:
                     raise RuntimeError(f"Refusing unsafe tar member: {member.name}")
-                if member.issym() or member.islnk():
+                if member.issym():
+                    link = Path(member.linkname)
+                    if link.is_absolute():
+                        raise RuntimeError(f"Refusing absolute symlink in archive: {member.name} -> {member.linkname}")
+                    resolved_link = (target.parent / link).resolve()
+                    if resolved_link != dest_resolved and dest_resolved not in resolved_link.parents:
+                        raise RuntimeError(f"Refusing escaping symlink in archive: {member.name} -> {member.linkname}")
+                elif member.islnk():
                     continue
                 tf.extract(member, dest)
     else:
@@ -406,15 +413,23 @@ class DownloadManager:
             exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
             found_server = False
             for file in extracted.rglob("*"):
+                is_lib = file.suffix.lower() in (".dll", ".so", ".dylib") or ".so." in file.name
+                if not (file.name == exe_name or is_lib):
+                    continue
+                dest = target_dir / file.name
+                if file.is_symlink():
+                    # Preserve SONAME symlinks (e.g. libllama.so.0 -> libllama.so.0.x.y) inside bin/llama/.
+                    link_target = os.readlink(file)
+                    dest.unlink(missing_ok=True)
+                    os.symlink(Path(link_target).name, dest)
+                    continue
                 if not file.is_file():
                     continue
-                if file.name == exe_name or file.suffix.lower() in (".dll", ".so", ".dylib") or ".so." in file.name:
-                    dest = target_dir / file.name
-                    shutil.copy2(file, dest)
-                    if file.name == exe_name:
-                        found_server = True
-                        if sys.platform != "win32":
-                            dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                shutil.copy2(file, dest)
+                if file.name == exe_name:
+                    found_server = True
+                    if sys.platform != "win32":
+                        dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             if not found_server:
                 raise RuntimeError(f"Downloaded archive did not contain {exe_name}.")
 

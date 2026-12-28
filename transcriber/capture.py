@@ -8,7 +8,6 @@ from __future__ import annotations
 import array
 import queue
 import re
-import select
 import shutil
 import subprocess
 import sys
@@ -27,17 +26,56 @@ def downsample_to_16k_mono(pcm: bytes, src_rate: int, channels: int) -> bytes:
     """Convert signed 16-bit interleaved PCM at any sample rate/channel count to 16 kHz mono."""
     if not pcm:
         return b""
+    ch = max(1, int(channels))
+    trimmed_len = len(pcm) - (len(pcm) % (2 * ch))
+    if trimmed_len <= 0:
+        return b""
+
+    # Fast vectorized path when numpy is installed (e.g. with diarization).
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        arr = np.frombuffer(pcm[:trimmed_len], dtype=np.int16).astype(np.float32)
+        if ch == 2:
+            mono_f = arr.reshape(-1, 2).mean(axis=1)
+        elif ch > 2:
+            # Surround headsets often send speech only on front L/R or center; average active channels only.
+            grid = arr.reshape(-1, ch)
+            active = np.abs(grid).mean(axis=0) > 10.0
+            mono_f = grid[:, active].mean(axis=1) if active.any() else grid[:, :2].mean(axis=1)
+        else:
+            mono_f = arr
+        if src_rate == RATE or len(mono_f) < 2:
+            return np.clip(mono_f, -32768, 32767).astype(np.int16).tobytes()
+        if src_rate > RATE and src_rate % RATE == 0:
+            factor = src_rate // RATE
+            usable = (len(mono_f) // factor) * factor
+            if usable >= factor:
+                down = mono_f[:usable].reshape(-1, factor).mean(axis=1)
+                return np.clip(down, -32768, 32767).astype(np.int16).tobytes()
+        out_len = max(1, int(len(mono_f) * RATE / float(src_rate)))
+        x_old = np.linspace(0.0, 1.0, len(mono_f), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+        return np.clip(np.interp(x_new, x_old, mono_f), -32768, 32767).astype(np.int16).tobytes()
+    except ImportError:
+        pass
+
     samples = array.array("h")
-    samples.frombytes(pcm[:len(pcm) - (len(pcm) % (2 * max(1, channels)))])
-    if channels > 1:
-        mono = array.array("h", (
-            int(sum(samples[i:i + channels]) / channels)
-            for i in range(0, len(samples), channels)
-        ))
+    samples.frombytes(pcm[:trimmed_len])
+    if ch == 2:
+        left, right = samples[0::2], samples[1::2]
+        mono = array.array("h", ((a + b) >> 1 for a, b in zip(left, right)))
+    elif ch > 2:
+        # Use front L/R channels (or average) cheaply without inner-slice allocations.
+        left, right = samples[0::ch], samples[1::ch]
+        mono = array.array("h", ((a + b) >> 1 for a, b in zip(left, right)))
     else:
         mono = samples
+
     if src_rate == RATE or len(mono) < 2:
         return mono.tobytes()
+    if src_rate > RATE and src_rate % RATE == 0:
+        step = src_rate // RATE
+        return mono[::step].tobytes()
 
     ratio = src_rate / float(RATE)
     out_len = max(1, int(len(mono) / ratio))
@@ -210,6 +248,10 @@ class SubprocessAudioStream(AudioStream):
         except OSError:
             pass
         finally:
+            try:
+                self._proc.stdout.close()
+            except OSError:
+                pass
             self._queue.put(None)
 
     def read(self, timeout: float = 0.3) -> bytes | None:
@@ -227,7 +269,8 @@ class SubprocessAudioStream(AudioStream):
             except (subprocess.TimeoutExpired, OSError):
                 try:
                     self._proc.kill()
-                except OSError:
+                    self._proc.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
                     pass
 
     @property
@@ -268,15 +311,17 @@ class WasapiAudioStream(AudioStream):
                 dev = self._pa.get_device_info_by_index(wasapi["defaultInputDevice"])
 
             self._src_rate = int(dev["defaultSampleRate"])
-            self._channels = max(1, min(2, int(dev["maxInputChannels"])))
+            # WASAPI loopback often requires the device's native channel count (e.g. 6/8 on surround headsets).
+            native_ch = int(dev.get("maxInputChannels") or 0)
+            self._channels = native_ch if native_ch > 0 else (2 if loopback else 1)
             self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
             self._closed = False
 
             def callback(in_data: bytes, _frame_count: int, _time_info: Any, _status: Any) -> tuple[None, int]:
+                # Keep the real-time audio callback O(1); resample on the reader thread instead.
                 if not self._closed:
-                    converted = downsample_to_16k_mono(in_data, self._src_rate, self._channels)
                     try:
-                        self._queue.put_nowait(converted)
+                        self._queue.put_nowait(in_data)
                     except queue.Full:
                         pass
                 return None, pyaudio.paContinue
@@ -297,9 +342,12 @@ class WasapiAudioStream(AudioStream):
 
     def read(self, timeout: float = 0.3) -> bytes | None:
         try:
-            return self._queue.get(timeout=timeout)
+            raw = self._queue.get(timeout=timeout)
         except queue.Empty:
             return None if self._closed else b""
+        if raw is None:
+            return None
+        return downsample_to_16k_mono(raw, self._src_rate, self._channels)
 
     def close(self) -> None:
         if self._closed:

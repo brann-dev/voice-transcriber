@@ -5,7 +5,9 @@ import {
   formatClock,
   formatTranscriptPlain,
   formatTranscriptWithAiPrompt,
+  friendlyHardwareSummary,
   hasReadyAsr,
+  initialSetupStep,
   speakerCounts,
 } from './logic'
 import type { ModelItem } from './types'
@@ -86,5 +88,18 @@ describe('setup readiness helpers', () => {
     ]
     expect(firstInstalledModel(list, 'asr', 'cohere-2.0')).toBe('cohere-2.0-nano')
     expect(firstInstalledModel(list, 'asr', 'cohere-2.0-nano')).toBe('cohere-2.0-nano')
+  })
+
+  it('picks the right starting setup step based on what is installed', () => {
+    const empty = [model({ id: 'cohere-2.0', installed: false }), model({ id: 'nemotron-3-diarization', kind: 'diarize', installed: false })]
+    expect(initialSetupStep(empty, { llama_server: '', diarize_runtime: { available: true, missing: [] } })).toBe(1)
+    expect(initialSetupStep(empty, { llama_server: '/bin/llama-server', diarize_runtime: { available: true, missing: [] } })).toBe(2)
+
+    const withAsr = [model({ id: 'cohere-2.0', installed: true }), model({ id: 'nemotron-3-diarization', kind: 'diarize', installed: false })]
+    expect(initialSetupStep(withAsr, { llama_server: '/bin/llama-server', diarize_runtime: { available: true, missing: [] } })).toBe(3)
+
+    expect(
+      friendlyHardwareSummary({ os: 'Windows', backend: 'cuda', gpu_label: 'RTX 4070 (12 GB VRAM)', tier: 'gpu_full' })
+    ).toContain('full high-accuracy')
   })
 })

@@ -13,5 +13,12 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, '../transcriber/static'),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/app.js',
+        chunkFileNames: 'assets/[name].js',
+        assetFileNames: 'assets/app[extname]',
+      },
+    },
   },
 })

@@ -49,7 +49,10 @@ class TestSessionAndServer(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as err:
-            return err.code, err.read()
+            try:
+                return err.code, err.read()
+            finally:
+                err.close()
 
     def test_security_headers_and_static_ui(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,6 +65,7 @@ class TestSessionAndServer(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(req, timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
 
                 # Cross-origin POST is rejected
                 code, _ = self._req(
@@ -120,12 +124,38 @@ class TestSessionAndServer(unittest.TestCase):
                 self.assertIsNotNone(live)
                 assert live is not None
                 self.assertEqual(live["phase"], "done", live.get("error"))
+                self.assertEqual(live["title"], "# demo-call.wav")
                 self.assertTrue(stub.closed)
                 self.assertEqual(len(live["lines"]), 1)
                 self.assertEqual(live["lines"][0]["text"], "Transcribed clip 1.")
                 self.assertTrue(stub.calls[0]["clean"])
                 self.assertEqual(stub.calls[0]["language"], "en")
+                # Temporary uploaded copy is automatically cleaned up
+                self.assertEqual(list(paths.uploads_dir(root).iterdir()), [])
                 fname = live["file"]
+
+                # Second upload in the same minute never overwrites the first transcript
+                code2, _ = self._req(
+                    base,
+                    "/api/session/upload?asr_model=cohere-2.0&diarize=0",
+                    method="POST",
+                    body=wav,
+                    headers={"X-VT-Filename": "demo-call.wav", "Content-Type": "application/octet-stream"},
+                )
+                self.assertEqual(code2, 200)
+                deadline2 = time.monotonic() + 15.0
+                live2 = None
+                while time.monotonic() < deadline2:
+                    _, raw_state = self._req(base, "/api/state")
+                    live2 = json.loads(raw_state.decode("utf-8"))["live"]
+                    if live2 and live2["id"] != live["id"] and live2["phase"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(live2)
+                assert live2 is not None
+                self.assertEqual(live2["phase"], "done")
+                self.assertNotEqual(live2["file"], fname)
+                self._req(base, "/api/meeting/delete", method="POST", body=json.dumps({"file": live2["file"]}).encode())
 
                 # Search transcripts
                 code, raw = self._req(base, "/api/meetings?q=Transcribed")

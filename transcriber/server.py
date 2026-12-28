@@ -7,6 +7,7 @@ import mimetypes
 import os
 import queue
 import re
+import secrets
 import socket
 import threading
 import time
@@ -72,6 +73,18 @@ class AppState:
         self._job_lock = threading.Lock()
         self.busy_job = ""
         self._devices_cache: dict[str, Any] = {"at": 0.0, "data": {"mics": [], "speakers": [], "note": ""}}
+        self._hw_base: dict[str, Any] | None = None
+
+    def _hardware(self) -> dict[str, Any]:
+        # Cache slow GPU/RAM probes (nvidia-smi) so SSE ticks never re-spawn nvidia-smi 4x/sec.
+        if self._hw_base is None:
+            self._hw_base = hardware.detect_hardware(self.root)
+        hw = dict(self._hw_base)
+        llama_path = paths.find_llama_server(self.root)
+        ffmpeg_path = paths.find_ffmpeg(self.root)
+        hw["llama_server"] = str(llama_path) if llama_path else ""
+        hw["ffmpeg"] = str(ffmpeg_path) if ffmpeg_path else ""
+        return hw
 
     def _ping(self) -> None:
         self.bus.publish("update")
@@ -87,7 +100,7 @@ class AppState:
         return sorted(p.stem for p in vdir.glob("*.wav") if p.is_file())
 
     def snapshot(self) -> dict[str, Any]:
-        hw = hardware.detect_hardware(self.root)
+        hw = self._hardware()
         with self._lock:
             live = self.current_session.snapshot(since=0) if self.current_session else None
         return {
@@ -103,7 +116,18 @@ class AppState:
             "busy": self.busy_job,
         }
 
-    def start_session(self, body: dict[str, Any], *, file_path: Path | None = None) -> dict[str, Any]:
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self.current_session and self.current_session.running())
+
+    def start_session(
+        self,
+        body: dict[str, Any],
+        *,
+        file_path: Path | None = None,
+        display_name: str = "",
+        delete_file_after: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             if self.current_session and self.current_session.running():
                 raise RuntimeError("A transcription session is already running. Stop it first.")
@@ -143,6 +167,8 @@ class AppState:
             asr_model=asr_model,
             listen_mode=listen_mode,
             file_path=file_path,
+            display_name=display_name,
+            delete_file_after=delete_file_after,
             clean_mode=clean_mode,
             language=language,
             context_prompt=context_prompt,
@@ -352,11 +378,12 @@ def create_server(
                     else:
                         out = p.read_text(encoding="utf-8", errors="replace")
                         dl_name = p.name
+                    safe_dl = re.sub(r'["\r\n\\]', "_", dl_name)
                     self._send_bytes(
                         200,
                         out.encode("utf-8"),
                         "text/plain; charset=utf-8",
-                        {"Content-Disposition": f'attachment; filename="{dl_name}"'},
+                        {"Content-Disposition": f'attachment; filename="{safe_dl}"'},
                     )
                 elif url.path == "/api/events":
                     self._serve_sse()
@@ -386,6 +413,8 @@ def create_server(
             qs = urllib.parse.parse_qs(url.query)
             try:
                 if url.path == "/api/session/upload":
+                    if state.is_running():
+                        raise RuntimeError("A transcription session is already running. Stop it first.")
                     raw_name = urllib.parse.unquote(self.headers.get("X-VT-Filename") or "recording.wav")
                     base = Path(raw_name).name
                     ext = Path(base).suffix.lower()
@@ -395,7 +424,7 @@ def create_server(
                     if length <= 0 or length > MAX_UPLOAD_BYTES:
                         raise ValueError("Uploaded file is empty or exceeds the 2 GB limit.")
                     safe_base = re.sub(r"[^\w.-]+", "_", base)[:100]
-                    dest = paths.uploads_dir(state.root) / f"{int(time.time())}-{safe_base}"
+                    dest = paths.uploads_dir(state.root) / f"{int(time.time())}-{secrets.token_hex(6)}-{safe_base}"
                     remaining = length
                     with open(dest, "wb") as out:
                         while remaining > 0:
@@ -412,7 +441,14 @@ def create_server(
                         "diarize": qs.get("diarize", ["1"])[0] not in ("0", "false"),
                         "keep_audio": qs.get("keep_audio", ["0"])[0] in ("1", "true"),
                     }
-                    self._send_json(200, state.start_session(opts, file_path=dest))
+                    try:
+                        self._send_json(
+                            200,
+                            state.start_session(opts, file_path=dest, display_name=base, delete_file_after=True),
+                        )
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
                     return
 
                 body = self._read_json()
@@ -460,10 +496,11 @@ def create_server(
                 elif url.path == "/api/meeting/delete":
                     fname = str(body.get("file") or "")
                     p = session.safe_transcript_path(fname, state.root)
-                    stem = p.stem
+                    clip_pat = re.compile(re.escape(p.stem) + r"-\d{6}-.+-\d+\.wav")
                     p.unlink()
-                    for clip in p.parent.glob(f"{stem}-*.wav"):
-                        clip.unlink(missing_ok=True)
+                    for entry in os.scandir(p.parent):
+                        if entry.is_file() and clip_pat.fullmatch(entry.name):
+                            Path(entry.path).unlink(missing_ok=True)
                     state._ping()
                     self._send_json(200, {"deleted": fname})
                 elif url.path == "/api/models/download":

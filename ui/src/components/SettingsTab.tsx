@@ -17,7 +17,9 @@ export function SettingsTab({ state, onRefresh }: Props) {
     setErr('')
     setSaved('')
     try {
-      await api.saveSettings({ my_name: myName.trim(), notes_prompt: notesPrompt })
+      const res = await api.saveSettings({ my_name: myName.trim(), notes_prompt: notesPrompt })
+      setMyName(res.settings.my_name)
+      setNotesPrompt(res.notes_prompt)
       await onRefresh()
       setSaved('Settings saved.')
     } catch (e) {

@@ -68,12 +68,21 @@ def run_tray(url: str, httpd, state: server.AppState, root: Path | None) -> bool
 
 
 def main(argv: list[str] | None = None) -> None:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    # Internal worker mode so PyInstaller-frozen executables can spawn CPU diarization cleanly.
+    if len(raw_argv) >= 2 and raw_argv[0] == "--diarize-worker":
+        from transcriber import diarize_worker
+
+        sys.argv = ["diarize_worker", *raw_argv[1:]]
+        diarize_worker.main()
+        return
+
     parser = argparse.ArgumentParser(description="Voice Transcriber — local private meeting transcriber.")
     parser.add_argument("--port", type=int, default=9965, help="Local port (default: 9965)")
     parser.add_argument("--data-dir", default="", help="Override folder for transcripts, models, and settings")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser tab automatically")
     parser.add_argument("--no-tray", action="store_true", help="Run in terminal mode without a system tray icon")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     root = Path(args.data_dir).expanduser().resolve() if args.data_dir else None
     if root:

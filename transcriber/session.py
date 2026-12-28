@@ -23,6 +23,16 @@ LONGEST_SECONDS = 28
 PAUSE_TENTHS = 5
 TURN_TENTHS = 8
 SPOKEN_RE = re.compile(r"^\*\*\[([\d:]+)\] (.+?):\*\* (.*)$", re.M)
+_TRANSCRIPT_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _unique_transcript_path(folder: Path, stem: str) -> Path:
+    candidate = folder / f"{stem}.md"
+    idx = 2
+    while candidate.exists():
+        candidate = folder / f"{stem}-{idx}.md"
+        idx += 1
+    return candidate
 
 
 def save_wav(path: Path, audio: bytes) -> None:
@@ -73,12 +83,18 @@ def list_transcripts(root: Path | None = None, query: str = "", limit: int = 120
             kept.add(match.group(1))
     q = query.strip().lower()
     items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, int]] = set()
     for entry in entries:
         if not entry.name.endswith(".md") or entry.name.startswith(".") or not entry.is_file():
             continue
         try:
             st = entry.stat()
-            parsed = read_transcript(Path(entry.path))
+            ckey = (entry.path, st.st_mtime_ns, st.st_size)
+            seen_keys.add(ckey)
+            parsed = _TRANSCRIPT_CACHE.get(ckey)
+            if parsed is None:
+                parsed = read_transcript(Path(entry.path))
+                _TRANSCRIPT_CACHE[ckey] = parsed
         except OSError:
             continue
         if q:
@@ -96,6 +112,9 @@ def list_transcripts(root: Path | None = None, query: str = "", limit: int = 120
             "changed": st.st_mtime,
             "when": time.strftime("%d %b %Y, %H:%M", time.localtime(st.st_mtime)),
         })
+    if len(_TRANSCRIPT_CACHE) > 500:
+        for stale in [k for k in _TRANSCRIPT_CACHE if k not in seen_keys]:
+            _TRANSCRIPT_CACHE.pop(stale, None)
     items.sort(key=lambda item: item["changed"], reverse=True)
     return items[:limit]
 
@@ -196,11 +215,12 @@ def save_voices_from_transcript(filename: str, root: Path | None = None) -> list
 
     messages: list[str] = []
     worker = diarize.Diarizer(people, root=root)
-    if not worker.failed:
-        worker.hear(bytes(3 * RATE * 2))
+    try:
+        if not worker.failed:
+            worker.hear(bytes(3 * RATE * 2))
+    finally:
         worker.finish()
     if worker.failed or len(worker.ahead) < worker.lead:
-        # Fallback: save raw clips when diarizer is unavailable so voice-saving still works gracefully? No, require clean cuts.
         raise RuntimeError(f"Could not isolate clear speech: {worker.failed or 'diarizer did not complete'}")
 
     for (name, s0, s1), (_, audio) in zip(worker.spans, people):
@@ -225,6 +245,8 @@ class MeetingSession:
         asr_model: str,
         listen_mode: str = "both",
         file_path: Path | None = None,
+        display_name: str = "",
+        delete_file_after: bool = False,
         clean_mode: bool = False,
         language: str = "",
         context_prompt: str = "",
@@ -243,6 +265,8 @@ class MeetingSession:
         self.asr_model = asr_model
         self.listen_mode = listen_mode
         self.file_path = file_path
+        self.display_name = display_name.strip() or (file_path.name if file_path else "")
+        self.delete_file_after = delete_file_after
         self.clean_mode = clean_mode
         self.language = language
         self.context_prompt = context_prompt
@@ -267,6 +291,7 @@ class MeetingSession:
         self.title = ""
         self._asr_server: Any = None
         self._streams: list[capture.AudioStream] = []
+        self._diarizers: list[diarize.Diarizer] = []
 
         spec = catalog.MODEL_BY_ID[asr_model]
         bits = [spec.name]
@@ -274,8 +299,8 @@ class MeetingSession:
             bits.append("clean")
         if language:
             bits.append(language)
-        if file_path:
-            bits.append(file_path.name)
+        if self.file_path:
+            bits.append(self.display_name)
         else:
             bits.append({"both": "mic + speakers", "speakers": "speakers only", "mic": "mic only"}.get(listen_mode, listen_mode))
         if keep_audio:
@@ -342,11 +367,11 @@ class MeetingSession:
             started = datetime.datetime.now()
             mdir = paths.meetings_dir(self.root)
             if self.file_path:
-                safe_stem = re.sub(r"[^\w.-]+", "_", self.file_path.stem)[:60]
-                self.transcript_path = mdir / f"{started:%Y-%m-%d_%H%M}-{safe_stem}.md"
-                self.title = f"# {self.file_path.name}"
+                safe_stem = re.sub(r"[^\w.-]+", "_", Path(self.display_name).stem)[:60] or "audio"
+                self.transcript_path = _unique_transcript_path(mdir, f"{started:%Y-%m-%d_%H%M}-{safe_stem}")
+                self.title = f"# {self.display_name}"
             else:
-                self.transcript_path = mdir / f"{started:%Y-%m-%d_%H%M}.md"
+                self.transcript_path = _unique_transcript_path(mdir, f"{started:%Y-%m-%d_%H%M}")
                 self.title = f"# Meeting, {started:%d %B %Y, %H:%M}"
 
             # Validate language before loading ASR weights.
@@ -359,8 +384,6 @@ class MeetingSession:
             else:
                 self._asr_server = asr.ASRServer(self.asr_model, root=self.root).start()
 
-            self._write_markdown()
-
             sources: list[tuple[str, capture.AudioStream, datetime.datetime | None, diarize.Diarizer | None]] = []
             me_label = self.my_name or "Me"
             if self.file_path:
@@ -370,6 +393,8 @@ class MeetingSession:
                     diarize.Diarizer(diarize.load_voice_samples(paths.voices_dir(self.root)), root=self.root, on_message=self._add_message)
                     if self.enable_diarize else None
                 )
+                if diar:
+                    self._diarizers.append(diar)
                 sources.append(("Them", stream, datetime.datetime(1, 1, 1), diar))
             else:
                 if self.listen_mode in ("both", "mic"):
@@ -383,11 +408,15 @@ class MeetingSession:
                         diarize.Diarizer(diarize.load_voice_samples(paths.voices_dir(self.root)), root=self.root, on_message=self._add_message)
                         if self.enable_diarize else None
                     )
+                    if diar:
+                        self._diarizers.append(diar)
                     sources.append(("Them", spk_stream, None, diar))
+
+            self._write_markdown()
 
             with self._lock:
                 self.phase = "listening"
-            self._add_message("Listening…" if not self.file_path else f"Transcribing {self.file_path.name}…")
+            self._add_message("Listening…" if not self.file_path else f"Transcribing {self.display_name}…")
 
             listeners = [
                 threading.Thread(target=self._listen_loop, args=(who, stream, origin, diar), daemon=True)
@@ -428,10 +457,20 @@ class MeetingSession:
         finally:
             for stream in list(self._streams):
                 stream.close()
+            for diar in list(self._diarizers):
+                try:
+                    diar.finish()
+                except Exception:
+                    pass
             if self._asr_server is not None:
                 try:
                     self._asr_server.close()
                 except Exception:
+                    pass
+            if self.delete_file_after and self.file_path is not None:
+                try:
+                    self.file_path.unlink(missing_ok=True)
+                except OSError:
                     pass
 
     def _listen_loop(
@@ -521,7 +560,7 @@ class MeetingSession:
                         drain_waiting()
                 drain_waiting()
 
-        if voices and not voices.failed:
+        if voices:
             voices.finish()
         drain_waiting(at_all=True)
         hand_over()
