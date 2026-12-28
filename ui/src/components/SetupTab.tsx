@@ -38,6 +38,10 @@ function readOpen(): boolean | null {
   }
 }
 
+function countOf(n: number, what: string): string {
+  return `${n} ${what}${n === 1 ? '' : 's'}`
+}
+
 function saveOpen(open: boolean): void {
   try {
     localStorage.setItem(OPEN_KEY, open ? '1' : '0')
@@ -272,8 +276,19 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
             toggleChooser()
           }}
         >
-          <span className="chooser-title">Choose models yourself</span>
-          <span className="hint">Compare the speech models, add or remove parts one by one</span>
+          <span className="chooser-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+              <circle cx="9" cy="7" r="2.6" fill="var(--surface)" />
+              <circle cx="15" cy="17" r="2.6" fill="var(--surface)" />
+            </svg>
+          </span>
+          <span className="chooser-text">
+            <span className="chooser-title">Choose models yourself</span>
+            <span className="hint">Compare the speech models, add or remove parts one by one</span>
+          </span>
+          <span className="fold-button">{open ? 'Hide' : 'Show the options'}</span>
         </summary>
 
         <div className="stepper" role="tablist" aria-label="Setup steps">
@@ -365,7 +380,7 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
             </div>
 
             <details className="advanced">
-              <summary className="details-summary">Details</summary>
+              <summary className="details-quiet">Details</summary>
               <p className="hint">
                 The engine is llama.cpp, an open-source project; file support is FFmpeg.
                 {hw.llama_server ? (
@@ -405,9 +420,14 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
             {secondaryAsr.length > 0 ? (
               <details className="advanced" open={secondaryAsr.some((m) => m.installed) || undefined}>
                 <summary className="details-summary">
-                  {hw.tier === 'gpu_full'
-                    ? 'Lighter models: smaller downloads, a little less accurate'
-                    : 'Full-size models: more accurate, for computers with a strong graphics card'}
+                  <span className="fold-label">
+                    <strong>{countOf(secondaryAsr.length, hw.tier === 'gpu_full' ? 'lighter speech model' : 'full-size speech model')}</strong>
+                    <span className="hint">
+                      {hw.tier === 'gpu_full'
+                        ? 'Smaller downloads, a little less accurate'
+                        : 'More accurate, for computers with a strong graphics card'}
+                    </span>
+                  </span>
                 </summary>
                 <div className="stack-cards">{secondaryAsr.map((item) => renderSpeechCard(item))}</div>
               </details>
@@ -511,7 +531,11 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
 
             {otherLlm.length > 0 ? (
               <details className="advanced" open={otherLlm.some((m) => m.installed) || undefined}>
-                <summary className="details-summary">Another summary model</summary>
+                <summary className="details-summary">
+                  <span className="fold-label">
+                    <strong>{otherLlm.length === 1 ? 'Another summary model' : countOf(otherLlm.length, 'more summary model')}</strong>
+                  </span>
+                </summary>
                 <div className="stack-cards">{otherLlm.map((item) => renderSummaryCard(item))}</div>
               </details>
             ) : null}
