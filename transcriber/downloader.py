@@ -34,7 +34,7 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import __version__, catalog, engine, hardware, paths, runtime
 
@@ -1026,7 +1026,9 @@ class DownloadManager:
     def _add_microsoft_part(self, needed: tuple[str, ...], although_there: bool = False) -> bool:
         """Have Microsoft's own installer add its C++ runtime where Windows lacks it. True when it ran.
 
-        although_there: a program that just failed says that what is there is not enough.
+        The way for an app that came without its own copies of the runtime, and for a program that those
+        copies did not get going. although_there: a program that just failed says that what is there is
+        not enough.
         """
         missing = runtime.microsoft_files_missing(needed)
         if sys.platform != "win32" or self._microsoft_part_added or not (missing or although_there):
@@ -1075,20 +1077,56 @@ class DownloadManager:
                                 f"needs. After that, press Try again.\n\nDetails:\n{details}")
         return RuntimeError(engine.microsoft_part_missing(details))
 
-    def _with_microsoft_part(self, needed: tuple[str, ...], check: Callable[[], Any]) -> Any:
-        """Run a check that a program starts, and once more if Microsoft's runtime was missing or outdated."""
+    def _microsoft_part_up_front(self, needed: tuple[str, ...]) -> None:
+        """An app without its own copies of Microsoft's runtime has to ask Microsoft's installer for it.
+
+        That one wants a Yes from whoever sits at the computer: it runs first, while they are still looking.
+        """
+        if runtime.packed_microsoft_folder() is None:
+            self._add_microsoft_part(needed)
+
+    def _add_packed_microsoft_part(self, beside: Iterable[Path]) -> bool:
+        """Put the app's own copies of Microsoft's runtime beside a program. True when that changed something."""
+        try:
+            return bool(runtime.add_packed_microsoft_files(beside))
+        except OSError as err:
+            if err.errno == errno.ENOSPC:
+                raise
+            return False                # a folder that cannot be written: Microsoft's installer is the other way
+
+    def _with_microsoft_part(self, needed: tuple[str, ...], check: Callable[[], Any], beside: Iterable[Path] = ()) -> Any:
+        """Run a check that a program starts, seeing to it that Microsoft's runtime is there for it.
+
+        Where Windows lacks the runtime, the app's own copies go beside the program first, and nobody is
+        asked anything. A program that still fails the way a missing or outdated runtime makes it fail
+        gets those copies if it had none yet. If they do not help either (a program newer than this app
+        can need a newer runtime), Microsoft's installer puts the newest into Windows, and the copies go.
+        """
+        beside = list(beside)
+        packed = bool(runtime.microsoft_files_missing(needed)) and self._add_packed_microsoft_part(beside)
         try:
             return check()
         except engine.DoesNotStart as err:
-            if not (err.lacks_microsoft_part or err.crashed) or not self._add_microsoft_part(needed, although_there=True):
+            if not (err.lacks_microsoft_part or err.crashed):
                 raise
+            first = err
+        if not packed and self._add_packed_microsoft_part(beside):
+            try:
+                return check()
+            except engine.DoesNotStart as err:
+                if not (err.lacks_microsoft_part or err.crashed):
+                    raise
+                first = err
+        if not self._add_microsoft_part(needed, although_there=True):
+            raise first
+        runtime.remove_packed_microsoft_files(beside)
         return check()
 
     # ---- the engine ----------------------------------------------------------------------------
 
     def _install_llama_server(self) -> None:
         clear_leftovers(self.root)
-        self._add_microsoft_part(runtime.ENGINE_NEEDS)      # first, while whoever pressed the button is still looking
+        self._microsoft_part_up_front(runtime.ENGINE_NEEDS)
         hw = hardware.detect_hardware(self.root)
         self._update(phase="downloading", message="Finding the right engine for this computer…", indeterminate=True)
         release = resolve_llama_release()
@@ -1112,7 +1150,8 @@ class DownloadManager:
                 try:
                     self._stage_llama_build(assets, tmp / f"work-{number}", staged, exe_name)
                     self._update(phase="extracting", message="Checking that the engine starts…", indeterminate=True)
-                    self._with_microsoft_part(runtime.ENGINE_NEEDS, lambda program=staged / exe_name: check_program_starts(program))
+                    self._with_microsoft_part(runtime.ENGINE_NEEDS, lambda program=staged / exe_name: check_program_starts(program),
+                                              beside=[staged])
                 except InterruptedError:
                     raise
                 except engine.DoesNotStart as err:
@@ -1245,7 +1284,7 @@ class DownloadManager:
     def _install_speaker_runtime(self) -> None:
         """Python, PyTorch and Transformers for speaker labels, in a folder of the app's own."""
         clear_leftovers(self.root)
-        self._add_microsoft_part(runtime.SPEAKER_SOFTWARE_NEEDS)
+        self._microsoft_part_up_front(runtime.SPEAKER_SOFTWARE_NEEDS)
         uv = runtime.find_uv(self.root)
         if uv is None:
             self._update(phase="downloading", message="Getting the installer for the voice-recognition software…", indeterminate=True)
@@ -1269,7 +1308,8 @@ class DownloadManager:
         self._check_cancel()
         self._update(message="Checking that it runs on this computer…", file="")
         try:
-            version = self._with_microsoft_part(runtime.SPEAKER_SOFTWARE_NEEDS, lambda: runtime.smoke_test(self.root))
+            version = self._with_microsoft_part(runtime.SPEAKER_SOFTWARE_NEEDS, lambda: runtime.smoke_test(self.root),
+                                                beside=runtime.speaker_program_folders(self.root))
         except engine.DoesNotStart as err:
             if not err.lacks_microsoft_part:
                 raise

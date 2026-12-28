@@ -82,15 +82,16 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ inputs.include_diarize }}" -eq "true") {
-            .\packaging\build-windows.ps1 -IncludeDiarize
+            .\packaging\build-windows.ps1 -IncludeDiarize -RequireVcRuntime
           } else {
-            .\packaging\build-windows.ps1
+            .\packaging\build-windows.ps1 -RequireVcRuntime
           }
       - name: Install it and use it as a new user would
         shell: pwsh
         env:
           # The runner has Microsoft's Visual C++ runtime, many new PCs do not: act as if it were
-          # missing, so that fetching it, checking its signature and installing it are tried too.
+          # missing, so that the app puts its own copies of it beside the engine and the voice
+          # software. Afterwards both are started and asked which copies they loaded.
           VT_ASSUME_NO_VC_RUNTIME: "1"
           PYTHONIOENCODING: utf-8
         run: |
@@ -100,12 +101,14 @@ jobs:
           if (-not (Test-Path $exe)) { throw "The installer did not put the app at $exe." }
           Invoke-WebRequest -Uri $env:SAMPLE_URL -OutFile sample.mp3
           if ((Get-FileHash sample.mp3 -Algorithm SHA256).Hash.ToLower() -ne $env:SAMPLE_SHA256) { throw "The sample recording is not the expected file." }
-          Start-Process -FilePath $exe -ArgumentList "--port", "9977", "--no-browser", "--data-dir", (Join-Path $env:RUNNER_TEMP "vt-data")
+          $data = Join-Path $env:RUNNER_TEMP "vt-data"
+          $logsBefore = @(Get-ChildItem -Path $env:TEMP -Filter "dd_vcredist*" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+          Start-Process -FilePath $exe -ArgumentList "--port", "9977", "--no-browser", "--data-dir", $data
           python packaging\smoke_test.py --port 9977 --audio sample.mp3 --expect moon
-          $result = $LASTEXITCODE
-          Write-Host "Logs of Microsoft's installer, if it ran:"
-          Get-ChildItem -Path $env:TEMP -Filter "dd_vcredist*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)  $($_.Length) bytes" }
-          if ($result -ne 0) { throw "The installed app did not get through a first use." }
+          if ($LASTEXITCODE -ne 0) { throw "The installed app did not get through a first use." }
+          $ran = @(Get-ChildItem -Path $env:TEMP -Filter "dd_vcredist*" -ErrorAction SilentlyContinue | Where-Object { $logsBefore -notcontains $_.Name })
+          if ($ran.Count -gt 0) { throw "Microsoft's installer ran ($($ran[0].Name)): the app's own copies of the runtime were not put to use." }
+          .\packaging\check-packed-runtime.ps1 -DataDir $data
       - uses: actions/upload-artifact@v4
         with:
           name: VoiceTranscriber-Windows-Setup

@@ -4,9 +4,13 @@
 .PARAMETER IncludeDiarize
     Carry PyTorch and Transformers for speaker labels inside the installer (about 150 MB more).
     Without it the installer is small, and the app fetches them itself when Speaker Labels are added.
+.PARAMETER RequireVcRuntime
+    Stop when Microsoft's Visual C++ runtime files cannot be taken from a Visual Studio on this computer.
+    Without it such a build is made anyway, and its app asks Microsoft's installer for the runtime.
 #>
 param(
-    [switch]$IncludeDiarize
+    [switch]$IncludeDiarize,
+    [switch]$RequireVcRuntime
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +52,52 @@ Write-Host "==> Drawing the icon..." -ForegroundColor Cyan
 $Assets = Join-Path $Root ".build-assets"
 & $Py packaging\make_icon.py $Assets; Assert-Ok "Drawing the icon"
 
+Write-Host "==> Collecting Microsoft's Visual C++ runtime..." -ForegroundColor Cyan
+# The engine and PyTorch are built on Microsoft's C++ runtime, and a fresh Windows does not have it.
+# Visual Studio hands those files out to go along with a program (its "REDIST list"; the terms are
+# those of the Visual Studio this is built with). Unchanged copies ride in the installer, and the app
+# puts them beside the programs that need them where Windows has none (transcriber/runtime.py).
+$VcRuntime = Join-Path $Assets "vcruntime"
+if (Test-Path $VcRuntime) { Remove-Item -Recurse -Force $VcRuntime }
+$VcPacked = @{}
+$VsFolders = @()
+$VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) { $VsFolders = @(& $VsWhere -all -products * -property installationPath) }
+foreach ($Arch in @("x64", "arm64")) {
+    # Several versions can be installed side by side: the newest runs everything built for an older one.
+    $Newest = $null
+    foreach ($Vs in $VsFolders) {
+        $Pattern = Join-Path $Vs "VC\Redist\MSVC\*\$Arch\Microsoft.VC*.CRT"
+        foreach ($Dir in @(Get-Item -Path $Pattern -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+            $Main = Join-Path $Dir.FullName "msvcp140.dll"
+            if (-not (Test-Path $Main)) { continue }
+            $Info = (Get-Item $Main).VersionInfo
+            $Ver = [version]::new($Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+            if (-not $Newest -or $Ver -gt $Newest.Version) { $Newest = @{ Folder = $Dir.FullName; Version = $Ver } }
+        }
+    }
+    if (-not $Newest) { continue }
+    $Target = Join-Path $VcRuntime $Arch
+    New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    $Names = @()
+    foreach ($File in Get-ChildItem -Path $Newest.Folder -Filter "*.dll" -File) {
+        $Signature = Get-AuthenticodeSignature -LiteralPath $File.FullName
+        if ($Signature.Status -ne "Valid" -or "$($Signature.SignerCertificate.Subject)" -notmatch "O=Microsoft Corporation") {
+            throw "$($File.FullName) does not carry a valid signature of Microsoft's ($($Signature.Status))."
+        }
+        Copy-Item -LiteralPath $File.FullName -Destination $Target
+        $Names += $File.Name
+    }
+    $VcPacked[$Arch] = $Newest
+    Write-Host "    ${Arch}: version $($Newest.Version) from $($Newest.Folder)"
+    Write-Host "         $($Names -join ', ')"
+}
+if (-not $VcPacked.ContainsKey("x64")) {
+    $Lacking = "No Visual Studio with the Visual C++ runtime files (VC\Redist) was found on this computer"
+    if ($RequireVcRuntime) { throw "$Lacking." }
+    Write-Host "${Lacking}: this build's app asks Microsoft's installer for the runtime where Windows lacks it." -ForegroundColor Yellow
+}
+
 Write-Host "==> Bundling VoiceTranscriber.exe with PyInstaller..." -ForegroundColor Cyan
 $PyInstallerArgs = @(
     "-m", "PyInstaller",
@@ -74,6 +124,23 @@ if ($IncludeDiarize) {
 }
 $PyInstallerArgs += "launcher.py"
 & $Py @PyInstallerArgs; Assert-Ok "PyInstaller"
+
+# Microsoft's files go in after PyInstaller is done. Handed to it, it takes them for libraries of the
+# app itself and adds what they in turn load, from wherever on this computer it finds that.
+if ($VcPacked.Count -gt 0) {
+    $InBuild = Join-Path $Root "dist\VoiceTranscriber\_internal\vcruntime"
+    if (Test-Path $InBuild) { Remove-Item -Recurse -Force $InBuild }
+    Copy-Item -Recurse -Path $VcRuntime -Destination $InBuild
+}
+# They may only be passed on unchanged: see that the build holds them byte for byte.
+foreach ($Arch in $VcPacked.Keys) {
+    foreach ($File in Get-ChildItem -Path $VcPacked[$Arch].Folder -Filter "*.dll" -File) {
+        $Shipped = Join-Path $Root "dist\VoiceTranscriber\_internal\vcruntime\$Arch\$($File.Name)"
+        if (-not (Test-Path $Shipped) -or (Get-FileHash $Shipped).Hash -ne (Get-FileHash $File.FullName).Hash) {
+            throw "Microsoft's $($File.Name) ($Arch) is not in the build as Visual Studio has it."
+        }
+    }
+}
 
 $Iscc = Get-Command iscc -ErrorAction SilentlyContinue
 if ($Iscc) { $Iscc = $Iscc.Source }

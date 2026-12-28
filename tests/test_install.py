@@ -122,7 +122,8 @@ class TestMicrosoftPart(_WithServer):
             with _as_windows(), mock.patch.object(paths, "platform_tag", return_value="windows-x64"):
                 self.assertEqual(runtime.microsoft_files_missing(runtime.ENGINE_NEEDS, windows), [])
                 # An old version of the runtime: enough for the engine, not for PyTorch.
-                self.assertEqual(runtime.microsoft_files_missing(runtime.SPEAKER_SOFTWARE_NEEDS, windows), ["msvcp140_atomic_wait.dll"])
+                self.assertEqual(runtime.microsoft_files_missing(runtime.SPEAKER_SOFTWARE_NEEDS, windows),
+                                 ["msvcp140_atomic_wait.dll", "vcruntime140_threads.dll"])
                 self.assertEqual(runtime.microsoft_files_missing(runtime.ENGINE_NEEDS, self.root), list(runtime.ENGINE_NEEDS))
         with mock.patch.dict(os.environ, {"VT_ASSUME_NO_VC_RUNTIME": "1"}):
             with _as_windows(), mock.patch.object(paths, "platform_tag", return_value="windows-x64"):
@@ -244,6 +245,184 @@ class TestMicrosoftPart(_WithServer):
             runtime.smoke_test(self.root)
         self.assertTrue(ctx.exception.lacks_microsoft_part)
         self.assertNotRegex(_first_part(str(ctx.exception)), NOT_FOR_THE_SCREEN)
+
+
+class TestPackedMicrosoftPart(unittest.TestCase):
+    """The installed app's own copies of Microsoft's runtime, which go beside the programs that need them."""
+
+    FILES = ("concrt140.dll", "msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+             "vcruntime140_threads.dll")
+
+    def setUp(self):
+        tmp = _scratch()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bundle = self.root / "bundle"
+        self.packed = self.bundle / runtime.PACKED_FOLDER / "x64"
+        self.packed.mkdir(parents=True)
+        for name in self.FILES:
+            (self.packed / name).write_bytes(b"Microsoft's " + name.encode())
+        (self.packed / "notes.txt").write_text("not a library", encoding="utf-8")
+
+    def _installed_app(self, tag: str = "windows-x64") -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        stack.enter_context(_as_windows())
+        stack.enter_context(mock.patch.object(sys, "_MEIPASS", str(self.bundle), create=True))
+        stack.enter_context(mock.patch.object(paths, "platform_tag", return_value=tag))
+        return stack
+
+    def test_only_the_installed_windows_app_has_them_and_only_for_its_kind_of_processor(self):
+        with self._installed_app():
+            self.assertEqual(runtime.packed_microsoft_folder(), self.packed)
+        with self._installed_app("windows-arm64"):
+            self.assertIsNone(runtime.packed_microsoft_folder())
+            (self.bundle / runtime.PACKED_FOLDER / "arm64").mkdir()
+            self.assertIsNone(runtime.packed_microsoft_folder())            # an empty folder is none
+            (self.bundle / runtime.PACKED_FOLDER / "arm64" / "msvcp140.dll").write_bytes(b"for ARM")
+            self.assertEqual(runtime.packed_microsoft_folder().name, "arm64")
+        with _as_windows(), mock.patch.object(paths, "platform_tag", return_value="windows-x64"):
+            if not getattr(sys, "frozen", False):
+                self.assertIsNone(runtime.packed_microsoft_folder())        # run from its sources
+        if sys.platform != "win32":
+            with mock.patch.object(sys, "_MEIPASS", str(self.bundle), create=True):
+                self.assertIsNone(runtime.packed_microsoft_folder())
+                self.assertEqual(runtime.add_packed_microsoft_files([self.root]), [])
+
+    def test_they_go_beside_the_program_and_leave_what_is_there(self):
+        program = self.root / "llama"
+        program.mkdir()
+        (program / "vcruntime140.dll").write_bytes(b"the program's own")
+        with self._installed_app():
+            added = runtime.add_packed_microsoft_files([program, self.root / "no such folder"])
+            self.assertEqual(added, sorted(set(self.FILES) - {"vcruntime140.dll"}))
+            self.assertEqual(runtime.add_packed_microsoft_files([program]), [])        # nothing to do a second time
+        self.assertEqual((program / "vcruntime140.dll").read_bytes(), b"the program's own")
+        self.assertEqual((program / "msvcp140.dll").read_bytes(), b"Microsoft's msvcp140.dll")
+        # No notes.txt and no half files; the list of what was added is there.
+        self.assertEqual(sorted(path.name for path in program.iterdir()), sorted([*self.FILES, runtime.PACKED_NOTE]))
+
+    def test_a_newer_app_renews_its_copies_and_they_can_be_taken_away_again(self):
+        program = self.root / "python"
+        program.mkdir()
+        (program / "vcruntime140.dll").write_bytes(b"the program's own")
+        with self._installed_app():
+            runtime.add_packed_microsoft_files([program])
+            (self.packed / "msvcp140.dll").write_bytes(b"Microsoft's, a year later")        # the app was updated
+            (self.packed / "msvcp140_2.dll").write_bytes(b"new in that version")
+            self.assertEqual(runtime.add_packed_microsoft_files([program]), ["msvcp140.dll", "msvcp140_2.dll"])
+            self.assertEqual((program / "msvcp140.dll").read_bytes(), b"Microsoft's, a year later")
+            self.assertEqual((program / "vcruntime140.dll").read_bytes(), b"the program's own")
+        (program / runtime.PACKED_NOTE).write_text(
+            (program / runtime.PACKED_NOTE).read_text(encoding="utf-8") + "..\\python.exe\nsub/other.dll\n", encoding="utf-8")
+        (program / "python.exe").write_bytes(b"the program")
+        runtime.remove_packed_microsoft_files([program, self.root / "no such folder"])
+        self.assertEqual(sorted(path.name for path in program.iterdir()), ["python.exe", "vcruntime140.dll"])
+        runtime.remove_packed_microsoft_files([program])            # nothing noted: nothing touched
+        self.assertEqual(sorted(path.name for path in program.iterdir()), ["python.exe", "vcruntime140.dll"])
+
+    def test_a_copy_that_fails_leaves_no_half_file(self):
+        program = self.root / "llama"
+        program.mkdir()
+        with self._installed_app(), mock.patch.object(runtime.shutil, "copyfile", side_effect=OSError(28, "disk full")), \
+                self.assertRaises(OSError):
+            runtime.add_packed_microsoft_files([program])
+        # Only the note of what was about to be added: no library, and no half of one.
+        self.assertEqual([path.name for path in program.iterdir()], [runtime.PACKED_NOTE])
+
+    def test_the_voice_software_gets_them_in_the_apps_own_folders_only(self):
+        env = runtime.speaker_env_dir(self.root)
+        scripts = runtime.speaker_python(self.root).parent
+        scripts.mkdir(parents=True)
+        own = paths.runtime_dir(self.root) / "python" / "cpython-3.13.18-windows-x86_64-none"
+        own.mkdir(parents=True)
+        elsewhere = self.root / "somebody's Python"
+        elsewhere.mkdir()
+        self.assertEqual(runtime.speaker_program_folders(self.root), [scripts])        # no pyvenv.cfg yet
+        (env / "pyvenv.cfg").write_text(f"home = {own}\nimplementation = CPython\nuv = 0.14.0\n", encoding="utf-8")
+        self.assertEqual(runtime.speaker_program_folders(self.root), [scripts, own])
+        (env / "pyvenv.cfg").write_text(f"home = {elsewhere}\n", encoding="utf-8")
+        self.assertEqual(runtime.speaker_program_folders(self.root), [scripts])
+        (env / "pyvenv.cfg").write_text(f"home = {own / 'gone'}\n", encoding="utf-8")
+        self.assertEqual(runtime.speaker_program_folders(self.root), [scripts])
+
+    def _flow(self, missing: list[str], failures: list[Exception], packed: bool = True):
+        """One check of a program in a folder; returns (what the check saw beside it each time, the installer's calls)."""
+        program = Path(tempfile.mkdtemp(prefix="program-", dir=self.root))
+        manager = downloader.DownloadManager(root=self.root)
+        seen: list[bool] = []
+        failures = list(failures)
+
+        def check() -> str:
+            seen.append((program / "msvcp140.dll").is_file())
+            if failures:
+                raise failures.pop(0)
+            return "fine"
+
+        with contextlib.ExitStack() as stack:
+            if packed:
+                stack.enter_context(self._installed_app())
+            stack.enter_context(mock.patch.object(runtime, "microsoft_files_missing", return_value=missing))
+            installer = stack.enter_context(mock.patch.object(manager, "_add_microsoft_part", return_value=True))
+            try:
+                result: object = manager._with_microsoft_part(runtime.ENGINE_NEEDS, check, beside=[program])
+            except engine.DoesNotStart as err:
+                result = err
+        return result, seen, installer
+
+    def test_where_windows_lacks_it_the_copies_are_there_before_the_first_try_and_nobody_is_asked(self):
+        result, seen, installer = self._flow(["msvcp140.dll"], [])
+        self.assertEqual((result, seen), ("fine", [True]))
+        installer.assert_not_called()
+
+    def test_a_windows_that_has_it_is_left_to_use_its_own(self):
+        result, seen, installer = self._flow([], [])
+        self.assertEqual((result, seen), ("fine", [False]))
+        installer.assert_not_called()
+
+    def test_an_outdated_one_in_windows_is_overruled_by_the_copies_without_asking(self):
+        result, seen, installer = self._flow([], [engine.DoesNotStart("crashed", 0xC0000005)])
+        self.assertEqual((result, seen), ("fine", [False, True]))
+        installer.assert_not_called()
+
+    def test_when_the_copies_do_not_help_microsofts_installer_is_next(self):
+        lacking = engine.DoesNotStart("exit code 3221225781", DLL_NOT_FOUND)
+        result, seen, installer = self._flow(["msvcp140.dll"], [lacking])
+        # The second try runs on what the installer put into Windows: the copies no longer stand in its way.
+        self.assertEqual((result, seen), ("fine", [True, False]))
+        self.assertTrue(installer.call_args.kwargs["although_there"])
+        result, seen, installer = self._flow([], [lacking, engine.DoesNotStart("crashed", 0xC0000005)])
+        self.assertEqual((result, len(seen)), ("fine", 3))
+        installer.assert_called_once()
+
+    def test_a_failure_of_another_kind_is_not_laid_at_microsofts_door(self):
+        other = engine.DoesNotStart("exit code 1", 1)
+        result, seen, installer = self._flow([], [other])
+        self.assertIs(result, other)
+        installer.assert_not_called()
+        result, seen, installer = self._flow([], [engine.DoesNotStart("crashed", 0xC0000005), other])
+        self.assertIs(result, other)
+        installer.assert_not_called()
+
+    def test_an_app_without_copies_asks_microsofts_installer_first(self):
+        manager = downloader.DownloadManager(root=self.root)
+        with mock.patch.object(manager, "_add_microsoft_part") as installer:
+            with self._installed_app():
+                manager._microsoft_part_up_front(runtime.ENGINE_NEEDS)
+            installer.assert_not_called()
+            with _as_windows(), mock.patch.object(runtime, "packed_microsoft_folder", return_value=None):
+                manager._microsoft_part_up_front(runtime.ENGINE_NEEDS)
+            installer.assert_called_once_with(runtime.ENGINE_NEEDS)
+        result, seen, installer = self._flow(["msvcp140.dll"], [engine.DoesNotStart("x", DLL_NOT_FOUND)], packed=False)
+        self.assertEqual((result, seen), ("fine", [False, False]))
+        installer.assert_called_once()
+
+    def test_a_folder_that_cannot_be_written_is_no_reason_to_stop(self):
+        manager = downloader.DownloadManager(root=self.root)
+        with mock.patch.object(runtime, "add_packed_microsoft_files", side_effect=PermissionError(13, "held")):
+            self.assertFalse(manager._add_packed_microsoft_part([self.root]))
+        with mock.patch.object(runtime, "add_packed_microsoft_files", side_effect=OSError(28, "disk full")), \
+                self.assertRaises(OSError):
+            manager._add_packed_microsoft_part([self.root])
 
 
 class TestTrust(unittest.TestCase):
@@ -492,6 +671,31 @@ class TestEngineInstall(_WithServer):
 
     def _asked(self) -> list[str]:
         return list(dict.fromkeys(name for name, _ in _Files.asked))
+
+    def test_on_a_windows_without_microsofts_runtime_the_engine_gets_the_apps_copies(self):
+        packed = self.root / "packed"
+        packed.mkdir()
+        for name in runtime.ENGINE_NEEDS:
+            (packed / name).write_bytes(b"Microsoft's")
+        beside: list[list[str]] = []
+        self.starts = {}
+        checked = downloader.check_program_starts
+
+        def check(program: Path, *args) -> None:
+            beside.append(sorted(path.name for path in program.parent.glob("*140*.dll")))
+            checked(program, *args)
+
+        with mock.patch.object(runtime, "microsoft_files_missing", return_value=list(runtime.ENGINE_NEEDS)), \
+                mock.patch.object(runtime, "packed_microsoft_folder", return_value=packed), \
+                mock.patch.object(downloader, "check_program_starts", side_effect=check), \
+                mock.patch.object(self.manager, "_add_microsoft_part") as installer:
+            done = self._install()
+        self.assertEqual((done["phase"], done["error"]), ("done", ""))
+        installer.assert_not_called()
+        self.assertEqual(beside, [sorted(runtime.ENGINE_NEEDS)])
+        installed = self.root / "bin" / "llama"
+        self.assertEqual(sorted(path.name for path in installed.glob("*140*.dll")), sorted(runtime.ENGINE_NEEDS))
+        self.assertEqual(self._installed(), self.NAMES[0])
 
     def test_the_first_build_that_works_is_installed_and_its_archive_removed(self):
         done = self._install()

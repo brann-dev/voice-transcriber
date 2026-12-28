@@ -10,20 +10,23 @@ A copy of the app that already has the packages (a source checkout with requirem
 installed, or an installer built with them inside) uses those and fetches nothing.
 
 On Windows both this software and the engine need Microsoft's runtime for C++ programs. The last part
-of this file finds out whether it is there and runs Microsoft's installer for it, after its signature
-was checked; downloader.py decides when.
+of this file finds out whether it is there. Where it is not, the installed app puts its own copies of
+those files beside the program that needs them; without such copies, or when they do not help, it runs
+Microsoft's installer, after its signature was checked. downloader.py decides when.
 """
 from __future__ import annotations
 
+import filecmp
 import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import engine, paths
 
@@ -225,10 +228,15 @@ def mark_ready(torch_version: str, root: Path | None = None) -> None:
 
 # ---- Microsoft's runtime for C++ programs (Windows) ------------------------------------------------
 
-# What the programs load by name. PyTorch wants one more, which came years after the others: a
-# computer can have an old version of the runtime that the engine is content with and PyTorch is not.
+# What the programs load by name (read from their import tables, llama.cpp b13368 and PyTorch 2.15.0).
+# PyTorch wants two more, which came years after the others: a computer can have an old version of the
+# runtime that the engine is content with and PyTorch is not.
 ENGINE_NEEDS = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
-SPEAKER_SOFTWARE_NEEDS = (*ENGINE_NEEDS, "msvcp140_atomic_wait.dll")
+SPEAKER_SOFTWARE_NEEDS = (*ENGINE_NEEDS, "msvcp140_atomic_wait.dll", "vcruntime140_threads.dll")
+# In the installed app: Microsoft's own files, unchanged, in a folder for each kind of processor.
+PACKED_FOLDER = "vcruntime"
+# In a folder that got copies of them: their names, so that the copies can be renewed and taken away again.
+PACKED_NOTE = "microsoft-runtime-copies.txt"
 MICROSOFT_RESTART = 3010                       # done, but for what waits for the next start of Windows
 MICROSOFT_INSTALLER_FINE = (0, 1638, MICROSOFT_RESTART)     # 1638: a newer one is there already
 
@@ -236,8 +244,8 @@ MICROSOFT_INSTALLER_FINE = (0, 1638, MICROSOFT_RESTART)     # 1638: a newer one 
 def microsoft_files_missing(needed: tuple[str, ...], folder: Path | None = None) -> list[str]:
     """Which of these files of Microsoft's runtime this Windows lacks; none on other systems.
 
-    VT_ASSUME_NO_VC_RUNTIME=1 says "all of them", so that the real installer can be tried on a computer
-    that has it already.
+    VT_ASSUME_NO_VC_RUNTIME=1 says "all of them", so that adding them can be tried on a computer that
+    has them already.
     """
     if sys.platform != "win32":
         return []
@@ -247,6 +255,100 @@ def microsoft_files_missing(needed: tuple[str, ...], folder: Path | None = None)
         return wanted
     folder = folder or Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
     return [name for name in wanted if not (folder / name).is_file()]
+
+
+def packed_microsoft_folder() -> Path | None:
+    """Microsoft's runtime files that came with the app, for this computer's kind of processor.
+
+    The Windows installer carries them: packaging/build-windows.ps1 takes them from Visual Studio, which
+    hands them out to be shipped with a program. A copy that runs from its sources has none.
+    """
+    bundle = getattr(sys, "_MEIPASS", None)
+    if sys.platform != "win32" or not bundle:
+        return None
+    folder = Path(bundle) / PACKED_FOLDER / ("arm64" if paths.platform_tag().endswith("arm64") else "x64")
+    return folder if (folder / "msvcp140.dll").is_file() else None
+
+
+def _copies_noted(folder: Path) -> list[str]:
+    """The names of the files in this folder that are the app's copies of Microsoft's runtime."""
+    try:
+        lines = (folder / PACKED_NOTE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [name for name in (line.strip().lower() for line in lines) if re.fullmatch(r"[a-z0-9_]+\.dll", name)]
+
+
+def add_packed_microsoft_files(beside: Iterable[Path]) -> list[str]:
+    """Put the app's own copies of Microsoft's runtime into these folders. Returns the names that were added or renewed.
+
+    Windows looks for a program's libraries beside the program first, so the copies serve that program
+    and nothing else on the computer, and nobody is asked for permission. A library that the program
+    brought itself stays as it is; a copy from an older version of the app is replaced by this one's.
+    Nothing happens when the app came without the files.
+    """
+    packed = packed_microsoft_folder()
+    if packed is None:
+        return []
+    changed: list[str] = []
+    for folder in beside:
+        if not folder.is_dir():
+            continue
+        ours = _copies_noted(folder)
+        for source in sorted(packed.glob("*.dll")):
+            name = source.name.lower()
+            target = folder / source.name
+            if target.exists() and (name not in ours or filecmp.cmp(source, target, shallow=False)):
+                continue
+            if name not in ours:            # noted first: a copy that is there is always one that can be taken away
+                ours.append(name)
+                (folder / PACKED_NOTE).write_text("\n".join(ours) + "\n", encoding="utf-8")
+            part = target.with_name(target.name + ".part")
+            try:
+                shutil.copyfile(source, part)   # whole or not at all: half a library is worse than none
+                os.replace(part, target)
+            finally:
+                part.unlink(missing_ok=True)
+            changed.append(source.name)
+    return sorted(set(changed))
+
+
+def remove_packed_microsoft_files(beside: Iterable[Path]) -> None:
+    """Take the app's copies out of these folders again, so that the programs there use the runtime Windows has.
+
+    For after Microsoft's installer ran: what it put into Windows is newer than the app's copies, which
+    would stand in its way where they are.
+    """
+    for folder in beside:
+        for name in _copies_noted(folder):
+            try:
+                (folder / name).unlink(missing_ok=True)
+            except OSError:
+                return                  # held by a running program: the note stays, for a later try
+        try:
+            (folder / PACKED_NOTE).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def speaker_program_folders(root: Path | None = None) -> list[Path]:
+    """The folders that hold the Python program of the speaker software: its own, and the one it was made from.
+
+    The environment's python.exe hands on to the private Python that uv fetched, which pyvenv.cfg names
+    as "home". Only folders inside the app's own are named: nothing is ever copied into somebody's Python.
+    """
+    env = speaker_env_dir(root)
+    folders = [speaker_python(root).parent]
+    try:
+        lines = (env / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "home" and value.strip():
+            folders.append(Path(value.strip()))
+    ours = paths.runtime_dir(root).resolve()
+    return [folder for folder in dict.fromkeys(folders) if folder.is_dir() and folder.resolve().is_relative_to(ours)]
 
 
 def signature_problem(installer: Path, run: Callable[..., Any] = subprocess.run) -> str:

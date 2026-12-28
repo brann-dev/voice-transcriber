@@ -40,8 +40,6 @@ The app opens on **Setup**. Press **Download & install** under *Quick setup*: it
 
 Everything is downloaded once, from GitHub and Hugging Face, and kept on your computer. After that the app works without the internet.
 
-On Windows, setup may ask once for permission to add a free Microsoft component (the Visual C++ runtime, about 25 MB, fetched from Microsoft) that the engine is built on and that some new computers do not have yet. Choose **Yes**.
-
 ## Use
 
 - **Record a meeting:** open **Record & Files** and start the recording. Wear headphones, so that your microphone does not also pick up the other people from your speakers. Stop when the meeting is over; the transcript is saved as you go.
@@ -99,7 +97,7 @@ The tray icon needs `pip install -r requirements-base.txt` (on Windows `requirem
 | `--port N` | Another port. A second start on the same data folder opens the running copy instead |
 | `VT_LLAMA_SERVER`, `VT_FFMPEG` | Use a `llama-server` or `ffmpeg` you already have |
 | `VT_STATIC_DIR` | Serve another build of the page |
-| `VT_ASSUME_NO_VC_RUNTIME=1` | Windows: act as if Microsoft's Visual C++ runtime were missing, to try the step that fetches it |
+| `VT_ASSUME_NO_VC_RUNTIME=1` | Windows: act as if Microsoft's Visual C++ runtime were missing, to try the step that adds it |
 
 ### The page
 
@@ -114,5 +112,7 @@ npm run build                     # writes transcriber/static/
 ### Building and releasing
 
 `packaging\build-windows.ps1` builds `dist\installer\VoiceTranscriber-Setup.exe` on Windows (Python 3.12, Node 22 and [Inno Setup 6](https://jrsoftware.org/isinfo.php)). With `-IncludeDiarize` the installer carries PyTorch for speaker labels itself instead of fetching it later.
+
+The engine and PyTorch are built on Microsoft's Visual C++ runtime, which a fresh Windows does not have. The build takes that runtime's files from the Visual Studio on the build computer (`VC\Redist`, the files Microsoft lists as redistributable) and packs them into the installer unchanged; passing them on falls under the license terms of that Visual Studio. On a Windows without the runtime the app puts them beside the engine and the voice software, where only those two use them, and nobody is asked anything. A build made without Visual Studio has no such files (`-RequireVcRuntime` makes that an error): its app, like one run from the sources, asks Microsoft's own installer for the runtime, and Windows asks for permission once.
 
 A tag `vX.Y.Z` makes GitHub Actions build the Windows installer, the Mac app and the Linux bundle and publish them as a release. Before that, each build is used the way a new user would use it, by `packaging/smoke_test.py`: set up from nothing with real downloads, a short recording written down with speaker labels, quit. A release is only published when that worked on Windows and Linux. The version is the one line in `transcriber/__init__.py` (and `pyproject.toml`).
