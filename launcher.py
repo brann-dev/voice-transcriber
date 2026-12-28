@@ -8,13 +8,32 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import webbrowser
 from pathlib import Path
 
 from transcriber import paths, server
+
+
+def _open_browser(url: str) -> None:
+    """Open url in the default browser without leaking browser stderr into the terminal."""
+    if sys.platform.startswith("linux") and shutil.which("xdg-open"):
+        try:
+            subprocess.Popen(
+                ["xdg-open", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
 
 
 def _make_tray_icon(recording: bool = False):
@@ -46,7 +65,7 @@ def run_tray(url: str, httpd, state: server.AppState, root: Path | None) -> bool
         return False
 
     def on_open(_icon, _item=None) -> None:
-        webbrowser.open(url)
+        _open_browser(url)
 
     def on_folder(_icon, _item=None) -> None:
         paths.open_in_file_manager(paths.meetings_dir(root))
@@ -98,7 +117,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Voice Transcriber is running at {url}", flush=True)
 
     if not args.no_browser:
-        threading.Timer(0.35, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.35, lambda: _open_browser(url)).start()
 
     stop_event = threading.Event()
 
