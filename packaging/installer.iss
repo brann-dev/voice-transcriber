@@ -1,6 +1,6 @@
 ; Inno Setup script for Voice Transcriber (per-user install, no admin/UAC prompt required)
 #define MyAppName "Voice Transcriber"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppExeName "VoiceTranscriber.exe"
 
 [Setup]

@@ -4,6 +4,7 @@ import { HistoryTab } from './components/HistoryTab'
 import { MeetingTab } from './components/MeetingTab'
 import { SettingsTab } from './components/SettingsTab'
 import { SetupTab } from './components/SetupTab'
+import { SystemBar } from './components/SystemBar'
 import { hasReadyAsr } from './logic'
 import type { AppStateSnapshot, TabId } from './types'
 
@@ -68,7 +69,13 @@ export function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className={recording ? 'brand-dot recording' : 'brand-dot'} />
+          <span className={recording ? 'brand-badge recording' : 'brand-badge'} aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="9" y="2" width="6" height="12" rx="3" />
+              <path d="M5 10a7 7 0 0 0 14 0" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          </span>
           <div>
             <h1>Voice Transcriber</h1>
             <small>100% private · runs locally on your computer</small>
@@ -116,6 +123,8 @@ export function App() {
           {tab === 'settings' ? <SettingsTab state={state} onRefresh={refresh} /> : null}
         </>
       )}
+
+      {state ? <SystemBar busy={recording || Boolean(state.busy) || state.download.active} /> : null}
     </div>
   )
 }

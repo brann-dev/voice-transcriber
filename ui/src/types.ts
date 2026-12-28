@@ -129,4 +129,31 @@ export interface AppStateSnapshot {
   busy: string
 }
 
+export interface RamMetric {
+  used_gb: number
+  total_gb: number
+  free_gb: number
+  percent: number
+}
+
+export interface GpuMetric {
+  index: number
+  name: string
+  used_gb: number
+  total_gb: number
+  free_gb: number
+  percent: number
+  util_pct: number | null
+  temp_c: number | null
+}
+
+export interface SystemMetrics {
+  ram: RamMetric
+  gpus: GpuMetric[]
+  backend: 'cuda' | 'metal' | 'cpu'
+  models_bytes: number
+  disk_free_bytes: number
+  engine_status: string
+}
+
 export type TabId = 'record' | 'history' | 'setup' | 'settings'

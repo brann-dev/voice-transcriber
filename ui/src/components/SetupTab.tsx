@@ -10,6 +10,43 @@ interface Props {
   onFinish: () => void
 }
 
+function SpeechFeatureList({ item }: { item: ModelItem }) {
+  if (item.family === 'cohere') {
+    return (
+      <ul className="feat-list">
+        <li className="yes">
+          <span className="feat-mark" aria-hidden="true">✓</span>
+          <span>Top raw accuracy for English &amp; everyday calls</span>
+        </li>
+        <li className="yes">
+          <span className="feat-mark" aria-hidden="true">✓</span>
+          <span><strong>Clean mode</strong> — removes filler words (&ldquo;um&rdquo;, &ldquo;uh&rdquo;, false starts)</span>
+        </li>
+        <li className="no">
+          <span className="feat-mark" aria-hidden="true">✕</span>
+          <span><strong>No custom name or jargon hints</strong> — may misspell unusual names or acronyms</span>
+        </li>
+      </ul>
+    )
+  }
+  return (
+    <ul className="feat-list">
+      <li className="yes">
+        <span className="feat-mark" aria-hidden="true">✓</span>
+        <span><strong>Custom name &amp; jargon hints (recommended)</strong> — give it teammates&apos; names, clients, and acronyms so they&apos;re spelled right</span>
+      </li>
+      <li className="yes">
+        <span className="feat-mark" aria-hidden="true">✓</span>
+        <span><strong>52 languages &amp; dialects</strong> (vs. 14 on Cohere)</span>
+      </li>
+      <li className="no">
+        <span className="feat-mark" aria-hidden="true">✕</span>
+        <span>No automatic &ldquo;um&rdquo; / &ldquo;uh&rdquo; filler removal</span>
+      </li>
+    </ul>
+  )
+}
+
 export function SetupTab({ state, onRefresh, onFinish }: Props) {
   const [err, setErr] = useState('')
   const hw = state.hardware
@@ -27,8 +64,12 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
 
   const [step, setStep] = useState<SetupStep>(() => initialSetupStep(state.catalog, hw))
 
-  const recAsr = asrModels.find((m) => m.recommended) || asrModels[0]
-  const otherAsr = asrModels.filter((m) => m.id !== recAsr?.id)
+  const byId = (id: string) => asrModels.find((m) => m.id === id)
+  const fullAsr = [byId('cohere-2.0'), byId('qwen3-asr-1.7b')].filter((m): m is ModelItem => Boolean(m))
+  const lightAsr = [byId('cohere-2.0-nano'), byId('qwen3-asr-0.6b')].filter((m): m is ModelItem => Boolean(m))
+  const primaryAsr = hw.tier === 'gpu_full' ? fullAsr : lightAsr
+  const secondaryAsr = hw.tier === 'gpu_full' ? lightAsr : fullAsr
+
   const recLlm = llmModels.find((m) => m.recommended) || llmModels[0]
   const otherLlm = llmModels.filter((m) => m.id !== recLlm?.id)
 
@@ -42,23 +83,77 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
     }
   }
 
+  function renderSpeechCard(item: ModelItem, prominent = false) {
+    const badgeText =
+      item.family === 'cohere'
+        ? item.recommended
+          ? 'Best raw accuracy + Clean mode'
+          : 'Light + Clean mode'
+        : item.recommended
+          ? 'Best for custom names + 52 languages'
+          : 'Light + Custom name hints'
+
+    return (
+      <div key={item.id} className={prominent ? 'model-card speech-card hero' : 'model-card speech-card'}>
+        <div className="speech-card-body">
+          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+            <div>
+              <strong className="card-title">{item.name}</strong>
+              <div className="chips" style={{ marginTop: 6 }}>
+                <span className={item.recommended ? 'chip accent' : 'chip'}>{badgeText}</span>
+                <span className="chip">~{item.size_gb} GB</span>
+                <span className="chip">{item.family === 'cohere' ? '14 languages' : '52 languages'}</span>
+              </div>
+            </div>
+            <div className="speech-card-action">
+              {item.installed ? (
+                <div className="row">
+                  <span className="chip success">Downloaded ✓</span>
+                  <button
+                    className="btn"
+                    disabled={dl.active}
+                    onClick={() => {
+                      if (window.confirm(`Remove ${item.name} from disk?`)) {
+                        void runAction(() => api.deleteModel(item.id))
+                      }
+                    }}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ) : (
+                <button
+                  className={prominent ? 'btn primary' : 'btn'}
+                  disabled={dl.active}
+                  onClick={() => void runAction(() => api.downloadModel(item.id))}
+                >
+                  Download (~{item.size_gb} GB)
+                </button>
+              )}
+            </div>
+          </div>
+
+          <SpeechFeatureList item={item} />
+        </div>
+      </div>
+    )
+  }
+
   function renderModelCard(item: ModelItem, hero = false) {
     return (
       <div key={item.id} className={hero ? 'model-card hero' : 'model-card'}>
         <div>
           <div className="row" style={{ justifyContent: 'space-between' }}>
-            <strong>{item.name}</strong>
-            {item.recommended ? <span className="chip accent">Recommended for your PC</span> : null}
+            <strong className="card-title">{item.name}</strong>
+            {item.recommended ? <span className="chip accent">Recommended</span> : null}
           </div>
           <p className="hint" style={{ marginTop: 6 }}>
             {item.tagline}
           </p>
           <div className="chips">
             <span className="chip">~{item.size_gb} GB download</span>
-            {item.supports_clean ? <span className="chip">Clean mode (&ldquo;um/uh&rdquo; removal)</span> : null}
-            {item.supports_context_prompt ? <span className="chip">Custom name hints</span> : null}
+            <span className="chip">{item.languages}</span>
           </div>
-          <div className="hint">{item.languages}</div>
         </div>
         <div className="row" style={{ justifyContent: 'space-between' }}>
           <span className={item.installed ? 'chip success' : 'chip'}>
@@ -103,7 +198,7 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
         <div className="banner ok">
           <div>
             <strong>You&apos;re ready to transcribe!</strong>
-            <div className="hint">You can start recording now, or browse steps 3 &amp; 4 below for optional extras.</div>
+            <div className="hint">You can start recording now, or browse steps 2–4 below to add extra models.</div>
           </div>
           <button className="btn primary" onClick={onFinish}>
             Start Recording →
@@ -168,47 +263,57 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
             <strong>Your computer:</strong> {friendlyHardwareSummary(hw)}
           </p>
 
-          <div className="model-card hero" style={{ marginBottom: 12 }}>
-            <div>
-              <strong>Private AI Engine</strong> <span className="hint">(llama.cpp)</span>
-              <p className="hint">Powers offline speech-to-text and optional local summaries using your {hw.backend === 'cuda' ? 'NVIDIA graphics card' : hw.backend === 'metal' ? 'Apple Silicon chip' : 'computer'}.</p>
-            </div>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
-              <span className={engineReady ? 'chip success' : 'chip'}>
-                {engineReady ? 'Installed ✓' : 'Required — not installed yet'}
-              </span>
-              <button
-                className={engineReady ? 'btn' : 'btn primary large'}
-                disabled={dl.active}
-                onClick={() => void runAction(() => api.installRuntime('llama-server'))}
-              >
-                {engineReady ? 'Reinstall / Update' : 'Install Private Engine'}
-              </button>
-            </div>
-          </div>
-
-          <div className="model-card">
-            <div>
-              <strong>Audio &amp; Video File Support</strong> <span className="hint">(FFmpeg — optional, for drag &amp; drop)</span>
-              <p className="hint">Needed only if you want to drop in saved MP3, M4A, MP4, or video recordings to transcribe.</p>
-            </div>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
-              <span className={hw.ffmpeg ? 'chip success' : 'chip'}>
-                {hw.ffmpeg ? 'Installed ✓' : 'Not installed'}
-              </span>
-              {hw.os === 'Windows' ? (
-                <button
-                  className={engineReady && !hw.ffmpeg ? 'btn primary' : 'btn'}
-                  disabled={dl.active}
-                  onClick={() => void runAction(() => api.installRuntime('ffmpeg'))}
-                >
-                  {hw.ffmpeg ? 'Reinstall File Support' : 'Install File Support'}
-                </button>
-              ) : (
-                <span className="hint">
-                  {hw.ffmpeg ? 'Ready via system FFmpeg' : hw.os === 'Darwin' ? 'Run `brew install ffmpeg` if you want file drop' : 'Install `ffmpeg` from your package manager for file drop'}
+          <div className="stack-cards">
+            <div className="model-card hero">
+              <div>
+                <strong className="card-title">Private AI Engine</strong> <span className="hint">(llama.cpp)</span>
+                <p className="hint">
+                  Powers offline speech-to-text and optional local summaries using your{' '}
+                  {hw.backend === 'cuda' ? 'NVIDIA graphics card' : hw.backend === 'metal' ? 'Apple Silicon chip' : 'computer'}.
+                </p>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className={engineReady ? 'chip success' : 'chip'}>
+                  {engineReady ? 'Installed ✓' : 'Required — not installed yet'}
                 </span>
-              )}
+                <button
+                  className={engineReady ? 'btn' : 'btn primary large'}
+                  disabled={dl.active}
+                  onClick={() => void runAction(() => api.installRuntime('llama-server'))}
+                >
+                  {engineReady ? 'Reinstall / Update' : 'Install Private Engine'}
+                </button>
+              </div>
+            </div>
+
+            <div className="model-card">
+              <div>
+                <strong className="card-title">Audio &amp; Video File Support</strong>{' '}
+                <span className="hint">(FFmpeg — optional, for drag &amp; drop)</span>
+                <p className="hint">Needed only if you want to drop in saved MP3, M4A, MP4, or video recordings to transcribe.</p>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className={hw.ffmpeg ? 'chip success' : 'chip'}>
+                  {hw.ffmpeg ? 'Installed ✓' : 'Not installed'}
+                </span>
+                {hw.os === 'Windows' ? (
+                  <button
+                    className={engineReady && !hw.ffmpeg ? 'btn primary' : 'btn'}
+                    disabled={dl.active}
+                    onClick={() => void runAction(() => api.installRuntime('ffmpeg'))}
+                  >
+                    {hw.ffmpeg ? 'Reinstall File Support' : 'Install File Support'}
+                  </button>
+                ) : (
+                  <span className="hint">
+                    {hw.ffmpeg
+                      ? 'Ready via system FFmpeg'
+                      : hw.os === 'Darwin'
+                        ? 'Run `brew install ffmpeg` if you want file drop'
+                        : 'Install `ffmpeg` from your package manager for file drop'}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -224,20 +329,24 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
       {step === 2 ? (
         <div className="card">
           <div className="step-kicker">Step 2 of 4 · Required</div>
-          <h2>Download a speech-to-text model</h2>
+          <h2>Pick your speech-to-text model</h2>
           <p className="hint">
-            This is the AI model that listens to voices and turns them into a written transcript. We highlighted the best match for your computer below — just download one to get started.
+            These two are the main choices for your computer — download just one to get started, or download both and switch anytime depending on the meeting.
           </p>
 
-          {recAsr ? <div style={{ marginTop: 12 }}>{renderModelCard(recAsr, true)}</div> : null}
+          <div className="stack-cards" style={{ marginTop: 14 }}>
+            {primaryAsr.map((item) => renderSpeechCard(item, true))}
+          </div>
 
-          {otherAsr.length > 0 ? (
-            <details style={{ marginTop: 14 }} open={otherAsr.some((m) => m.installed)}>
-              <summary className="hint" style={{ cursor: 'pointer', fontWeight: 600 }}>
-                More speech models (52 languages, custom spelling hints, or lighter sizes)
+          {secondaryAsr.length > 0 ? (
+            <details style={{ marginTop: 16 }} open={secondaryAsr.some((m) => m.installed)}>
+              <summary className="details-summary">
+                {hw.tier === 'gpu_full'
+                  ? 'Lighter models (for laptops without a dedicated GPU or smaller downloads)'
+                  : 'Full-size models (best on PCs with a 6+ GB NVIDIA GPU or 16+ GB Apple Silicon)'}
               </summary>
-              <div className="grid-2" style={{ marginTop: 10 }}>
-                {otherAsr.map((item) => renderModelCard(item))}
+              <div className="stack-cards" style={{ marginTop: 10 }}>
+                {secondaryAsr.map((item) => renderSpeechCard(item, false))}
               </div>
             </details>
           ) : null}
@@ -343,9 +452,7 @@ export function SetupTab({ state, onRefresh, onFinish }: Props) {
 
           {otherLlm.length > 0 ? (
             <details style={{ marginTop: 12 }} open={otherLlm.some((m) => m.installed)}>
-              <summary className="hint" style={{ cursor: 'pointer', fontWeight: 600 }}>
-                Alternative offline summary writer
-              </summary>
+              <summary className="details-summary">Alternative offline summary writer</summary>
               <div style={{ marginTop: 10 }}>{otherLlm.map((item) => renderModelCard(item))}</div>
             </details>
           ) : null}

@@ -321,21 +321,28 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
             ) : null}
 
             {selectedSpec?.family === 'cohere' ? (
-              <div className="field">
-                <label htmlFor="lang-select">Meeting language (pick English if your calls are in English for best accuracy)</label>
-                <select id="lang-select" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={isRunning}>
-                  {COHERE_LANGUAGES.map(([code, label]) => (
-                    <option key={code} value={code}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <>
+                <div className="field">
+                  <label htmlFor="lang-select">Meeting language (pick English if your calls are in English for best accuracy)</label>
+                  <select id="lang-select" value={language} onChange={(e) => setLanguage(e.target.value)} disabled={isRunning}>
+                    {COHERE_LANGUAGES.map(([code, label]) => (
+                      <option key={code} value={code}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <p className="hint" style={{ marginTop: 4 }}>
+                  Note: Cohere does not support custom name or jargon hints — switch to <strong>Qwen3-ASR</strong> for meetings with unusual names or acronyms.
+                </p>
+              </>
             ) : null}
 
             {selectedSpec?.supports_context_prompt ? (
-              <div className="field">
-                <label htmlFor="context-prompt">Custom names &amp; jargon (optional, helps Qwen3-ASR spelling)</label>
+              <div className="field highlight-field">
+                <label htmlFor="context-prompt">
+                  Custom names &amp; jargon <span className="chip accent" style={{ marginLeft: 4 }}>Recommended</span>
+                </label>
                 <input
                   id="context-prompt"
                   type="text"
@@ -344,6 +351,7 @@ export function MeetingTab({ state, onRefresh, onGoSetup, onOpenTranscript }: Pr
                   onChange={(e) => setContextPrompt(e.target.value)}
                   disabled={isRunning}
                 />
+                <span className="hint">List teammates&apos; names, clients, or technical terms so Qwen3-ASR spells them accurately. Saved automatically for next time.</span>
               </div>
             ) : null}
           </div>

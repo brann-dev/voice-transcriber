@@ -1,4 +1,4 @@
-import type { AppSettings, AppStateSnapshot, DevicesInfo, LiveSession, MeetingSummary, OpenedMeeting } from './types'
+import type { AppSettings, AppStateSnapshot, DevicesInfo, LiveSession, MeetingSummary, OpenedMeeting, SystemMetrics } from './types'
 
 async function req<T>(path: string, body?: unknown): Promise<T> {
   const init: RequestInit =
@@ -17,6 +17,7 @@ async function req<T>(path: string, body?: unknown): Promise<T> {
 
 export const api = {
   state: () => req<AppStateSnapshot>('/api/state'),
+  metrics: () => req<SystemMetrics>('/api/metrics'),
   refreshDevices: () => req<DevicesInfo>('/api/devices?refresh=1'),
   meetings: (q = '') => req<MeetingSummary[]>(`/api/meetings?q=${encodeURIComponent(q)}`),
   meeting: (file: string) => req<OpenedMeeting>(`/api/meeting?file=${encodeURIComponent(file)}`),

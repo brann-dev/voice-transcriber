@@ -82,6 +82,14 @@ class TestSessionAndServer(unittest.TestCase):
                 self.assertIn("catalog", snap)
                 self.assertEqual(snap["meetings"], [])
 
+                # Valid GET /api/metrics returns live RAM/GPU/storage snapshot
+                code, raw_m = self._req(base, "/api/metrics")
+                self.assertEqual(code, 200)
+                metrics = json.loads(raw_m.decode("utf-8"))
+                self.assertIn("ram", metrics)
+                self.assertIn("gpus", metrics)
+                self.assertIn("engine_status", metrics)
+
                 # Built static index.html is served with CSP header
                 with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)

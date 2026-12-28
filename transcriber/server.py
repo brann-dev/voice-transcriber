@@ -74,6 +74,7 @@ class AppState:
         self.busy_job = ""
         self._devices_cache: dict[str, Any] = {"at": 0.0, "data": {"mics": [], "speakers": [], "note": ""}}
         self._hw_base: dict[str, Any] | None = None
+        self._metrics_cache: dict[str, Any] = {"at": 0.0, "disk_at": 0.0, "models_bytes": 0, "disk_free_bytes": 0, "data": None}
 
     def _hardware(self) -> dict[str, Any]:
         # Cache slow GPU/RAM probes (nvidia-smi) so SSE ticks never re-spawn nvidia-smi 4x/sec.
@@ -94,6 +95,50 @@ class AppState:
         if force or now - self._devices_cache["at"] > 15.0:
             self._devices_cache = {"at": now, "data": capture.list_audio_devices(self.root)}
         return self._devices_cache["data"]
+
+    def metrics(self) -> dict[str, Any]:
+        """Return live GPU VRAM, system RAM, storage footprint, and active engine status (TTL-cached)."""
+        now = time.monotonic()
+        cache = self._metrics_cache
+        if cache["data"] is not None and now - cache["at"] < 2.5:
+            out = dict(cache["data"])
+            out["engine_status"] = self._engine_status()
+            return out
+
+        hw = self._hardware()
+        ram = hardware.memory_usage()
+        gpus = hardware.detect_nvidia_gpus() if hw["backend"] == "cuda" else []
+        if now - cache["disk_at"] > 15.0 or cache["disk_at"] == 0.0:
+            mdir = paths.models_dir(self.root)
+            cache["models_bytes"] = hardware.folder_size_bytes(mdir)
+            cache["disk_free_bytes"] = hardware.disk_free_bytes(mdir)
+            cache["disk_at"] = now
+
+        data = {
+            "ram": ram,
+            "gpus": gpus,
+            "backend": hw["backend"],
+            "models_bytes": cache["models_bytes"],
+            "disk_free_bytes": cache["disk_free_bytes"],
+            "engine_status": self._engine_status(),
+        }
+        cache["data"] = data
+        cache["at"] = now
+        return data
+
+    def _engine_status(self) -> str:
+        with self._lock:
+            sess = self.current_session
+        if sess and sess.running():
+            spec = catalog.MODEL_BY_ID.get(sess.asr_model)
+            label = spec.name.split(" (")[0] if spec else sess.asr_model
+            return f"Transcribing ({label})"
+        if self.busy_job:
+            return self.busy_job.rstrip("…")
+        dl = self.downloads.snapshot()
+        if dl["active"]:
+            return f"Downloading {dl['label']}"
+        return "Idle (no model loaded in memory)"
 
     def saved_voices(self) -> list[str]:
         vdir = paths.voices_dir(self.root)
@@ -347,6 +392,10 @@ def create_server(
                     if not self._require_csrf():
                         return
                     self._send_json(200, state.snapshot())
+                elif url.path == "/api/metrics":
+                    if not self._require_csrf():
+                        return
+                    self._send_json(200, state.metrics())
                 elif url.path == "/api/devices":
                     if not self._require_csrf():
                         return

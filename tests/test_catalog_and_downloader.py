@@ -15,14 +15,17 @@ class TestCatalogAndDownloader(unittest.TestCase):
     def test_recommendations_adapt_to_hardware_tier(self):
         full = catalog.recommended_ids({"tier": "gpu_full"})
         self.assertIn("cohere-2.0", full)
+        self.assertIn("qwen3-asr-1.7b", full)
         self.assertIn("qwen3.5-4b", full)
 
         compact = catalog.recommended_ids({"tier": "gpu_compact"})
         self.assertIn("cohere-2.0-nano", compact)
+        self.assertIn("qwen3-asr-0.6b", compact)
         self.assertIn("qwen3.5-4b", compact)
 
         cpu = catalog.recommended_ids({"tier": "cpu_light"})
         self.assertIn("cohere-2.0-nano", cpu)
+        self.assertIn("qwen3-asr-0.6b", cpu)
         self.assertNotIn("qwen3.5-4b", cpu)
 
     def test_select_hf_files_for_gguf_and_diarize(self):

@@ -223,10 +223,10 @@ def installed_files(model_id: str, root: Path | None = None) -> dict[str, Any] |
 def recommended_ids(hw: dict[str, Any]) -> set[str]:
     tier = hw.get("tier", "cpu_light")
     if tier == "gpu_full":
-        return {"cohere-2.0", "qwen3.5-4b", "nemotron-3-diarization"}
+        return {"cohere-2.0", "qwen3-asr-1.7b", "qwen3.5-4b", "nemotron-3-diarization"}
     if tier == "gpu_compact":
-        return {"cohere-2.0-nano", "qwen3.5-4b", "nemotron-3-diarization"}
-    return {"cohere-2.0-nano", "nemotron-3-diarization"}
+        return {"cohere-2.0-nano", "qwen3-asr-0.6b", "qwen3.5-4b", "nemotron-3-diarization"}
+    return {"cohere-2.0-nano", "qwen3-asr-0.6b", "nemotron-3-diarization"}
 
 
 def catalog_status(hw: dict[str, Any], root: Path | None = None) -> list[dict[str, Any]]:

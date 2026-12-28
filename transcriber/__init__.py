@@ -1,3 +1,3 @@
 """Voice Transcriber — standalone local meeting & audio transcription app."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
