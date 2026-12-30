@@ -38,6 +38,10 @@ STAND_IN = textwrap.dedent('''
     else:
         out.write(b"ready 1 10 en,ru,uk\\n"); out.flush()
     count_file = os.environ.get("STAND_IN_COUNT", "")
+    def die():
+        os.close(1)             # as Windows has it: the pipe is seen to close a moment before the program has gone
+        time.sleep(0.3)
+        os._exit(134)
     while True:
         fields = inp.readline().decode().split()
         if not fields or fields == ["quit"]:
@@ -48,7 +52,9 @@ STAND_IN = textwrap.dedent('''
             asked = int(open(count_file).read() or 0) + 1 if os.path.exists(count_file) else 1
             open(count_file, "w").write(str(asked))
             if mode == "dies-once" and asked == 1:
-                sys.exit(134)
+                die()
+        if mode == "dies":
+            die()
         if mode == "stuck":
             time.sleep(30)
         if lang not in ("en", "ru", "uk"):
@@ -345,6 +351,12 @@ class TestTheProgram(unittest.TestCase):
         text, lang = srv.transcribe_pcm(_speech("still here"), language="en")
         self.assertTrue(text.endswith("still here"))
         self.assertEqual(self.count.read_text(), "2")
+
+    def test_a_program_that_keeps_dying_is_named_in_plain_words(self):
+        srv = self._server("dies").start()
+        with self.assertRaises(RuntimeError) as caught:
+            srv.transcribe_pcm(_speech("anyone"), language="en")
+        self.assertIn("stopped while it was writing this down", str(caught.exception))
 
     def test_a_pack_that_cannot_be_read_says_to_download_it_again(self):
         with self.assertRaises(RuntimeError) as caught:

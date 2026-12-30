@@ -310,11 +310,19 @@ class TinyASRServer:
             try:
                 text, code = self._ask(lang, hints, pcm, timeout)
             except OSError:
-                # The program went away mid-meeting: start it again, once.
+                # The program went away mid-meeting: start it again, once. Its last word can arrive a
+                # moment before it has gone (on Windows it does), so it is ended for certain first:
+                # a program that still counts as running would be asked again.
                 if self._closed:
                     raise RuntimeError(f"{self.what} was stopped.") from None
+                gone, self._proc = self._proc, None
+                if gone is not None:
+                    self._end(gone)
                 self.start()
-                text, code = self._ask(lang, hints, pcm, timeout)
+                try:
+                    text, code = self._ask(lang, hints, pcm, timeout)
+                except OSError:
+                    raise RuntimeError(f"{self.what} stopped while it was writing this down.") from None
         # The language is the one that was asked for, in the app's own spelling of it: the session
         # counts seconds per language and must not see one language under two names.
         del code
