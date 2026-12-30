@@ -1,0 +1,7 @@
+# Windows: the program carries Microsoft's C runtime inside itself. A fresh Windows has no
+# Visual C++ runtime, and this way the program asks for none.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -52,6 +52,13 @@ Write-Host "==> Drawing the icon..." -ForegroundColor Cyan
 $Assets = Join-Path $Root ".build-assets"
 & $Py packaging\make_icon.py $Assets; Assert-Ok "Drawing the icon"
 
+Write-Host "==> Building vt-tinyasr, the program that runs TinyASR..." -ForegroundColor Cyan
+# TinyASR publishes no programs to download: this build makes its own, from TinyASR's source at one
+# fixed commit. Needs git and Rust (https://rustup.rs). It is built with Microsoft's runtime inside
+# it, so that it starts on a Windows that has none.
+& $Py packaging\build_tinyasr.py; Assert-Ok "Building vt-tinyasr"
+$TinyAsr = Join-Path $Assets "tinyasr"
+
 Write-Host "==> Collecting Microsoft's Visual C++ runtime..." -ForegroundColor Cyan
 # The engine and PyTorch are built on Microsoft's C++ runtime, and a fresh Windows does not have it.
 # Visual Studio hands those files out to go along with a program (its "REDIST list"; the terms are
@@ -124,6 +131,12 @@ if ($IncludeDiarize) {
 }
 $PyInstallerArgs += "launcher.py"
 & $Py @PyInstallerArgs; Assert-Ok "PyInstaller"
+
+# vt-tinyasr goes in as the file it is: the app starts it as a program of its own (transcriber/paths.py).
+$TinyInBuild = Join-Path $Root "dist\VoiceTranscriber\_internal\tinyasr"
+if (Test-Path $TinyInBuild) { Remove-Item -Recurse -Force $TinyInBuild }
+Copy-Item -Recurse -Path $TinyAsr -Destination $TinyInBuild
+if (-not (Test-Path (Join-Path $TinyInBuild "vt-tinyasr.exe"))) { throw "vt-tinyasr.exe is not in the build." }
 
 # Microsoft's files go in after PyInstaller is done. Handed to it, it takes them for libraries of the
 # app itself and adds what they in turn load, from wherever on this computer it finds that.

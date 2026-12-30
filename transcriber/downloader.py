@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import errno
 import functools
+import gzip
 import hashlib
 import http.client
 import json
@@ -36,7 +37,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import __version__, catalog, engine, hardware, paths, runtime
+from . import __version__, catalog, engine, hardware, paths, runtime, tinyasr
 
 USER_AGENT = f"VoiceTranscriber/{__version__}"
 HF_API = "https://huggingface.co/api/models"
@@ -801,6 +802,8 @@ class DownloadManager:
     def start_model(self, model_id: str) -> dict[str, Any]:
         if model_id not in catalog.MODEL_BY_ID:
             raise ValueError(f"Unknown model: {model_id}")
+        if catalog.MODEL_BY_ID[model_id].family == "tinyasr" and not paths.find_tinyasr():
+            raise RuntimeError(tinyasr.NOT_IN_THIS_COPY)       # nothing here could read the pack
         return self._enqueue(self._model_jobs(catalog.MODEL_BY_ID[model_id]))
 
     def start_llama_server(self) -> dict[str, Any]:
@@ -812,10 +815,16 @@ class DownloadManager:
     def start_quick_setup(self, include: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
         """Everything this computer still lacks for recording, plus the optional parts named."""
         plan = catalog.quick_setup_plan(hardware.detect_hardware(self.root), self.root)
+        chosen = plan["items"] + [extra for extra in plan["optional"] if extra["target"] in include]
+        targets = [item["target"] for item in chosen if not item["done"]]
+        # A computer set up with TinyASR has no engine in its plan. What is added to it now may need one.
+        wants_engine = any(target.startswith("model:") and catalog.needs_engine(catalog.MODEL_BY_ID[target[6:]])
+                           for target in targets)
+        if wants_engine and "runtime:llama-server" not in targets and not paths.find_llama_server(self.root):
+            targets.insert(0, "runtime:llama-server")
         jobs: list[Job] = []
-        for item in plan["items"] + [extra for extra in plan["optional"] if extra["target"] in include]:
-            if not item["done"]:
-                jobs += self._jobs_for(item["target"])
+        for target in targets:
+            jobs += self._jobs_for(target)
         if not jobs:
             return self.snapshot()
         return self._enqueue(jobs)
@@ -958,9 +967,63 @@ class DownloadManager:
             expected_size=size, expected_sha256=sha256,
         )
 
+    def _install_tinyasr_pack(self, spec: catalog.ModelSpec) -> None:
+        """A TinyASR language pack: its model and the voice detector, both published gzipped."""
+        label = spec.name.split(" (")[0]
+        self._update(message=f"Looking up {label}…", indeterminate=True)
+        tree = _http_json(f"{HF_API}/{spec.repo_id}/tree/{spec.revision}/models")
+        if not isinstance(tree, list):
+            raise RuntimeError(f"The list of files to download could not be read. Try again later.\n\nDetails:\n{spec.repo_id}")
+        listed = {Path(str(item.get("path", ""))).name: item for item in tree if item.get("type") == "file"}
+        # What is unpacked last is what catalog.installed_files asks for last: the model.
+        wanted = [(f"{catalog.TINYASR_VAD}.gz", catalog.TINYASR_VAD),
+                  (f"{catalog.tinyasr_pack(spec)}.tzf.gz", f"{catalog.tinyasr_pack(spec)}.tzf")]
+        missing = [packed for packed, _ in wanted if packed not in listed]
+        if missing:
+            raise _model_files_missing(f"{', '.join(missing)} not found in {spec.repo_id} at {spec.revision[:12]}.")
+
+        dest_dir = catalog.model_folder(spec.id, self.root)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = sum(int(listed[packed].get("size") or 0) for packed, _ in wanted)
+        free = hardware.disk_free_bytes(dest_dir)
+        if free and 3 * total_bytes + 200 * 1024 * 1024 > free:         # the packed files, and what they unpack to
+            raise RuntimeError(
+                f"Not enough free disk space: this needs {3 * total_bytes / 1024 ** 2:.0f} MB and "
+                f"{free / 1024 ** 2:.0f} MB is free. Free up some space and try again."
+            )
+
+        completed = 0
+        for packed, plain in wanted:
+            item = listed[packed]
+            size = int(item.get("size") or 0)
+            url = f"{HF_RESOLVE}/{spec.repo_id}/resolve/{spec.revision}/{urllib.parse.quote(str(item['path']), safe='/')}"
+            got = self._fetch(url, dest_dir / packed, packed, size=size, sha256=_sha256_of(item),
+                              base=completed, overall=total_bytes)
+            completed += size or got
+        self._update(phase="installing", message=f"Unpacking {label}…", indeterminate=True, file="")
+        for packed, plain in wanted:
+            self._check_cancel()
+            unpacking = dest_dir / f"{plain}.unpacking"
+            try:
+                with gzip.open(dest_dir / packed, "rb") as src, open(unpacking, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+            except (EOFError, gzip.BadGzipFile, zlib.error) as err:
+                unpacking.unlink(missing_ok=True)
+                (dest_dir / packed).unlink(missing_ok=True)      # so that Try again fetches it anew
+                raise RuntimeError(f"A downloaded file of {label} is damaged. Press Try again.\n\nDetails:\n{packed}: {err}") from err
+            _replace(unpacking, dest_dir / plain)
+        for packed, _ in wanted:
+            try:
+                (dest_dir / packed).unlink()
+            except OSError:
+                pass                    # held by a virus scanner: a few megabytes that go with the pack
+
     def _install_model(self, spec: catalog.ModelSpec) -> None:
+        if spec.family == "tinyasr":
+            self._install_tinyasr_pack(spec)
+            return
         self._update(message=f"Looking up {spec.name.split(' (')[0]}…", indeterminate=True)
-        tree = _http_json(f"{HF_API}/{spec.repo_id}/tree/main")
+        tree = _http_json(f"{HF_API}/{spec.repo_id}/tree/{spec.revision}")
         if not isinstance(tree, list):
             raise RuntimeError(f"The list of files to download could not be read. Try again later.\n\nDetails:\n{spec.repo_id}")
         chosen, main_rel, mmproj_rel = select_hf_files(spec, tree)
@@ -985,7 +1048,7 @@ class DownloadManager:
         completed = 0
         for item in chosen:
             rel = item["path"]
-            url = f"{HF_RESOLVE}/{spec.repo_id}/resolve/main/{urllib.parse.quote(rel, safe='/')}"
+            url = f"{HF_RESOLVE}/{spec.repo_id}/resolve/{spec.revision}/{urllib.parse.quote(rel, safe='/')}"
             size = int(item.get("size") or 0)
             got = self._fetch(url, dest_dir / rel, Path(rel).name, size=size, sha256=_sha256_of(item),
                               base=completed, overall=total_bytes)

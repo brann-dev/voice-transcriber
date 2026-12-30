@@ -1261,6 +1261,21 @@ details[open] > .details-summary {
   margin: 6px 0 0;
 }
 
+/* The language of TinyASR and its button, side by side. */
+.tiny-pick {
+  margin-top: 8px;
+}
+
+.tiny-have {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+
 .model-card .hint {
   margin: 4px 0 0;
 }

@@ -11,8 +11,11 @@ import {
   initialSetupStep,
   installStatus,
   isRunning,
+  meetingLanguage,
   runningModelId,
   speakerClass,
+  tinyLanguageCount,
+  tinyLanguages,
 } from '../logic'
 import type { SetupStep } from '../logic'
 import type { AppStateSnapshot, DownloadState, ModelItem } from '../types'
@@ -112,10 +115,99 @@ function InstallButton(props: {
   )
 }
 
+/**
+ * TinyASR comes as many small packs, one to six languages each. Nobody should have to read a list
+ * of packs: the language is chosen, and the pack that has it is what the button downloads.
+ */
+function TinyAsrCard(props: {
+  packs: ModelItem[]
+  savedLanguage: string
+  dl: DownloadState
+  /** The pack to fetch, and the language it was chosen for. */
+  onDownload: (pack: ModelItem, language: string) => void
+  remove: (pack: ModelItem) => ReactNode
+}) {
+  const languages = tinyLanguages(props.packs)
+  const [picked, setPicked] = useState('')
+  // Until one is picked: the meeting language when TinyASR has it, else English.
+  const all = { family: 'tinyasr' as const, language_options: languages.map((lang): [string, string] => [lang.code, lang.label]) }
+  const code = picked || meetingLanguage(all, props.savedLanguage || 'en')
+  const chosen = languages.find((lang) => lang.code === code) ?? languages[0]
+  const pack = props.packs.find((m) => m.id === chosen?.pack)
+  const have = props.packs.filter((m) => m.installed)
+  if (!chosen || !pack) return null
+
+  const ready = pack.installed && installStatus(`model:${pack.id}`, true, props.dl) === 'done'
+  const others = pack.language_options.filter(([, label]) => label !== chosen.label).map(([, label]) => label)
+  const andOthers = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }).format(others)
+
+  return (
+    <div className="model-card speech-card">
+      <div className="speech-card-body">
+        <div>
+          <strong className="card-title">TinyASR</strong>
+          <div className="chips">
+            <span className="chip">Smallest download</span>
+            <span className="chip">{tinyLanguageCount(languages)} languages</span>
+          </div>
+        </div>
+        <ul className="feat-list">
+          <Feature yes>
+            <strong>Runs on any computer</strong> — small and old ones too, with no graphics card and without the engine
+          </Feature>
+          <Feature yes>
+            <strong>A tiny download</strong> — about {formatGb(pack.size_gb)} for a language pack
+          </Feature>
+          <Feature yes={false}>
+            <strong>Less accurate</strong> than the other speech models, with no clean mode and no hints for names
+          </Feature>
+          <Feature yes={false}>
+            <strong>One language per recording</strong> — the one you choose; it does not detect the language
+          </Feature>
+        </ul>
+
+        <div className="row bottom tiny-pick">
+          <div className="field grow">
+            <label htmlFor="tiny-language">Language to write down</label>
+            <select id="tiny-language" value={chosen.code} onChange={(e) => setPicked(e.target.value)}>
+              {languages.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          {ready ? (
+            <span className="chip success">Downloaded ✓</span>
+          ) : (
+            <InstallButton target={`model:${pack.id}`} done={false} dl={props.dl} className="btn primary" onClick={() => props.onDownload(pack, chosen.code)}>
+              Download — {formatGb(pack.size_gb)}
+            </InstallButton>
+          )}
+        </div>
+        {others.length > 0 ? <span className="hint">The same pack also writes {andOthers}.</span> : null}
+
+        {have.length > 0 ? (
+          <div className="tiny-have">
+            <strong>On this computer</strong>
+            {have.map((m) => (
+              <div key={m.id} className="row between">
+                <span>{m.languages}</span>
+                {props.remove(m)}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
 export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
   const [err, setErr] = useState('')
   const [step, setStep] = useState<SetupStep>(() => openStep || initialSetupStep(state.catalog, state.hardware))
   const [chosenOpen, setChosenOpen] = useState<boolean | null>(() => (openStep ? true : readOpen()))
+  const [tinyAsked, setTinyAsked] = useState(false)
   const chooser = useRef<HTMLDetailsElement>(null)
   const open = chosenOpen ?? state.quick_setup.ready
 
@@ -143,9 +235,14 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
   const llmReady = llmModels.some((m) => m.installed)
   const readyToRecord = canRecord(state)
 
+  // TinyASR is a card of its own, and only where this copy of the app can run it.
+  const tinyPacks = hw.tinyasr ? asrModels.filter((m) => m.family === 'tinyasr') : []
+  const tinyCount = tinyLanguageCount(tinyLanguages(tinyPacks))
+  const largerAsr = asrModels.filter((m) => m.family !== 'tinyasr')
+
   // The two that fit this computer first, the lighter or heavier pair folded away under them.
-  const fullSize = asrModels.filter((m) => m.min_vram_gb > 0)
-  const light = asrModels.filter((m) => m.min_vram_gb <= 0)
+  const fullSize = largerAsr.filter((m) => m.min_vram_gb > 0)
+  const light = largerAsr.filter((m) => m.min_vram_gb <= 0)
   const primaryAsr = hw.tier === 'gpu_full' ? fullSize : light
   const secondaryAsr = hw.tier === 'gpu_full' ? light : fullSize
 
@@ -160,6 +257,14 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
   function toggleChooser() {
     setChosenOpen(!open)
     saveOpen(!open)
+  }
+
+  /** Straight to the tiny model, for a computer the larger ones are too much for. */
+  function showTiny() {
+    setTinyAsked(true)
+    setStep(2)
+    setChosenOpen(true)
+    chooser.current?.scrollIntoView({ block: 'start' })
   }
 
   async function act(fn: () => Promise<unknown>) {
@@ -267,7 +372,12 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
 
   return (
     <>
-      <QuickSetup state={state} onRefresh={onRefresh} onFinish={onFinish} />
+      <QuickSetup
+        state={state}
+        onRefresh={onRefresh}
+        onFinish={onFinish}
+        onChooseTiny={tinyPacks.length > 0 && !asrReady ? showTiny : undefined}
+      />
 
       <details className="chooser" open={open} ref={chooser}>
         <summary
@@ -399,7 +509,16 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
             </details>
 
             <div className="step-footer">
-              <span />
+              {!engineReady && tinyPacks.length > 0 ? (
+                <span className="hint">
+                  A small or old computer?{' '}
+                  <button type="button" className="link-btn" onClick={showTiny}>
+                    TinyASR works without the engine
+                  </button>
+                </span>
+              ) : (
+                <span />
+              )}
               <button type="button" className="btn primary" disabled={!engineReady} onClick={() => setStep(2)}>
                 Next: Speech model →
               </button>
@@ -430,6 +549,32 @@ export function SetupTab({ state, openStep, onRefresh, onFinish }: Props) {
                   </span>
                 </summary>
                 <div className="stack-cards">{secondaryAsr.map((item) => renderSpeechCard(item))}</div>
+              </details>
+            ) : null}
+
+            {tinyPacks.length > 0 ? (
+              <details className="advanced" open={tinyAsked || hw.tier === 'cpu_light' || tinyPacks.some((m) => m.installed) || undefined}>
+                <summary className="details-summary">
+                  <span className="fold-label">
+                    <strong>TinyASR, for small or old computers</strong>
+                    <span className="hint">The smallest download, {tinyCount} languages, less accurate</span>
+                  </span>
+                </summary>
+                <div className="stack-cards">
+                  <TinyAsrCard
+                    packs={tinyPacks}
+                    savedLanguage={state.settings.language}
+                    dl={dl}
+                    onDownload={(pack, language) =>
+                      // The language picked here is the one to record in: the Record page then shows it.
+                      void act(async () => {
+                        await api.saveSettings({ language })
+                        await startInstall({ kind: 'model', id: pack.id })
+                      })
+                    }
+                    remove={removeButton}
+                  />
+                </div>
               </details>
             ) : null}
 

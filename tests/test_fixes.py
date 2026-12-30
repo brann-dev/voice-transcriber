@@ -384,6 +384,25 @@ class TestDamagedRecordings(_WithFolder):
             self.assertTrue(snap["error"].endswith("\n\nDetails:\n" + ended[1]))
             self.assertTrue(Path(snap["transcript"]).is_file())
 
+    def test_a_recording_is_heard_to_its_last_sound(self):
+        heard: list[int] = []
+
+        class Listening(_StubASR):
+            def transcribe_pcm(self, pcm: bytes, **kwargs) -> tuple[str, str]:
+                heard.append(len(pcm))
+                return super().transcribe_pcm(pcm, **kwargs)
+
+        # 2.04 seconds: the last 0.04 fill no tenth of a second, and a word may end in them.
+        with mock.patch.object(paths, "find_ffmpeg", return_value=Path("/x/ffmpeg")), \
+                mock.patch.object(capture, "probe_length", return_value=(2.04, True)), \
+                mock.patch.object(capture, "open_file_stream", return_value=_FakeStream(_tone(2.04), "gone")):
+            sess = session.MeetingSession(asr_model="cohere-2.0", root=self.root, file_path=self.root / "call.mp3",
+                                          enable_diarize=False, asr_server_factory=Listening)
+            sess.start()
+            self.assertTrue(_wait(lambda: not sess.running(), 60))
+        self.assertEqual((sess.snapshot()["phase"], sess.snapshot()["error"]), ("done", ""))
+        self.assertGreaterEqual(sum(heard), len(_tone(2.04)))
+
     def test_a_short_file_without_a_complaint_gets_a_hint_only(self):
         snap = self._write_down(_FakeStream(_tone(2.0), "gone"), (60.0, True))
         self.assertEqual((snap["phase"], snap["error"]), ("done", ""))

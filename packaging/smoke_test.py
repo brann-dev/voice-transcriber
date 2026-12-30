@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """A new user's first hour, against a copy of the app that is already running.
 
-Used by the release workflow on the built app of each system, where nobody can click: quick setup
-from nothing (the engine, FFmpeg, the speech model, speaker labels, all really downloaded), then a
-short recording dropped on the page and written down, then Quit. Needs only Python's own library.
+Used by the release workflow on the built app of each system, where nobody can click. First the
+smallest way in: a TinyASR pack on a computer that has no engine yet, a short recording written
+down with it, the pack removed again. Then quick setup from nothing (the engine, FFmpeg, the speech
+model, speaker labels, all really downloaded), the recording dropped on the page and written down
+with speaker labels, once more by TinyASR with speaker labels, then Quit. Needs only Python's own
+library.
 
     python packaging/smoke_test.py --port 9977 --audio sample.mp3 --expect moon
 """
@@ -18,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+TINY_PACK = "tinyasr-en-ru-uk"
 
 
 class Failed(Exception):
@@ -68,6 +72,60 @@ class App:
         return False
 
 
+def follow_downloads(app: App, minutes: float, what: str) -> None:
+    """Reports the downloads that were started until they have ended, and fails unless they ended well."""
+    deadline = time.monotonic() + minutes * 60
+    last = ""
+    while True:
+        snap = app.call("/api/state")["download"]
+        step = min(snap["batch_done"] + 1, snap["batch_total"])
+        line = f"step {step}/{snap['batch_total']} {snap['label']} | {snap['phase']} | {snap['message']}"
+        if line != last:
+            last = line
+            app.say("  " + line)
+        if not snap["active"]:
+            break
+        if time.monotonic() > deadline:
+            raise Failed(f"{what} was not finished after {minutes:.0f} minutes; last: {line}")
+        time.sleep(1)
+    if snap["phase"] != "done":
+        raise Failed(f"{what} ended as {snap['phase']}: {snap['message']}\n{snap['error']}")
+
+
+def tiny_model_first(app: App, audio: str, expect: str) -> int:
+    """The smallest way in: nothing but a TinyASR pack. Returns how many meetings that left behind."""
+    state = app.call("/api/state")
+    hw = state["hardware"]
+    if not hw.get("tinyasr"):
+        raise Failed("This build came without vt-tinyasr, the program that runs TinyASR.")
+    app.say("TinyASR runs in:", hw["tinyasr"], "| engine:", hw["llama_server"] or "(none yet)")
+    if audio and not hw["ffmpeg"] and not hw["platform_tag"].startswith("macos"):
+        app.call("/api/runtime/install", {"runtime": "ffmpeg"})     # only to read the MP3: TinyASR needs none
+        follow_downloads(app, 10, "FFmpeg")
+    app.call("/api/models/download", {"model_id": TINY_PACK})
+    follow_downloads(app, 10, "The TinyASR pack")
+
+    state = app.call("/api/state")
+    if not next(item for item in state["catalog"] if item["id"] == TINY_PACK)["installed"]:
+        raise Failed("The TinyASR pack was downloaded, yet the app does not count it as installed.")
+    plan = [item["target"] for item in state["quick_setup"]["items"]]
+    if not state["hardware"]["llama_server"] and "runtime:llama-server" in plan:
+        raise Failed(f"With a TinyASR pack as the speech model, setup still asks for the engine: {plan}")
+    meetings = 0
+    if audio and state["hardware"]["ffmpeg"]:
+        transcribe(app, audio, expect, 5.0, TINY_PACK, speaker_labels=False, meetings=1)
+        meetings = 1
+    else:
+        app.say("no recording or no FFmpeg: TinyASR not tried on speech")
+
+    # Removed again, so that what follows starts where a new user starts.
+    app.call("/api/models/delete", {"model_id": TINY_PACK})
+    if next(item for item in app.call("/api/state")["catalog"] if item["id"] == TINY_PACK)["installed"]:
+        raise Failed("The TinyASR pack was removed and is still there.")
+    app.say("TinyASR pack removed again")
+    return meetings
+
+
 def quick_setup(app: App, minutes: float) -> dict:
     state = app.call("/api/state")
     hw = state["hardware"]
@@ -84,22 +142,7 @@ def quick_setup(app: App, minutes: float) -> dict:
         app.say("everything is installed already")
         return state
     app.say("setup started:", started["batch_total"], "jobs")
-    deadline = time.monotonic() + minutes * 60
-    last = ""
-    while True:
-        snap = app.call("/api/state")["download"]
-        step = min(snap["batch_done"] + 1, snap["batch_total"])
-        line = f"step {step}/{snap['batch_total']} {snap['label']} | {snap['phase']} | {snap['message']}"
-        if line != last:
-            last = line
-            app.say("  " + line)
-        if not snap["active"]:
-            break
-        if time.monotonic() > deadline:
-            raise Failed(f"Setup was not finished after {minutes:.0f} minutes; last: {line}")
-        time.sleep(2)
-    if snap["phase"] != "done":
-        raise Failed(f"Setup ended as {snap['phase']}: {snap['message']}\n{snap['error']}")
+    follow_downloads(app, minutes, "Setup")
 
     state = app.call("/api/state")
     if not state["quick_setup"]["ready"]:
@@ -111,10 +154,10 @@ def quick_setup(app: App, minutes: float) -> dict:
     return state
 
 
-def transcribe(app: App, audio: str, expect: str, minutes: float, model: str) -> None:
+def transcribe(app: App, audio: str, expect: str, minutes: float, model: str, *, speaker_labels: bool, meetings: int) -> None:
     with open(audio, "rb") as handle:
         recording = handle.read()
-    query = urllib.parse.urlencode({"asr_model": model, "diarize": "1", "clean_mode": "0"})
+    query = urllib.parse.urlencode({"asr_model": model, "diarize": "1" if speaker_labels else "0", "clean_mode": "0"})
     started = app.call(f"/api/session/upload?{query}", raw=recording,
                        headers={"X-VT-Filename": "smoke%20test.mp3", "Content-Type": "application/octet-stream"})
     app.say("recording taken in:", started["about"])
@@ -137,14 +180,15 @@ def transcribe(app: App, audio: str, expect: str, minutes: float, model: str) ->
     text = " ".join(line["text"] for line in live["lines"]).lower()
     if not live["lines"] or (expect and expect.lower() not in text):
         raise Failed(f"The transcript does not hold the expected word {expect!r}.")
-    if any("unavailable" in message.lower() for message in live["messages"]):
+    if speaker_labels and any("unavailable" in message.lower() for message in live["messages"]):
         raise Failed("Speaker labels did not run.")
-    if not all(line["who"].startswith("Speaker ") for line in live["lines"]):
+    if speaker_labels and not all(line["who"].startswith("Speaker ") for line in live["lines"]):
         raise Failed(f"The lines carry no speaker labels: {[line['who'] for line in live['lines']]}")
-    meetings = app.call("/api/meetings")
-    if len(meetings) != 1 or meetings[0]["lines"] != len(live["lines"]):
-        raise Failed(f"The transcript was not saved as one meeting: {meetings}")
-    app.say("saved as", meetings[0]["file"])
+    saved = app.call("/api/meetings")
+    mine = [meeting for meeting in saved if meeting["file"] == live["file"]]
+    if len(saved) != meetings or len(mine) != 1 or mine[0]["lines"] != len(live["lines"]):
+        raise Failed(f"The transcript was not saved as meeting {meetings}: {saved}")
+    app.say("saved as", mine[0]["file"])
 
 
 def main() -> int:
@@ -153,21 +197,29 @@ def main() -> int:
     parser.add_argument("--audio", default="", help="a short recording of speech to transcribe")
     parser.add_argument("--expect", default="", help="a word the transcript must contain")
     parser.add_argument("--setup-minutes", type=float, default=30.0)
+    parser.add_argument("--only-tinyasr", action="store_true", help="stop after the TinyASR part: a quick check of a build")
     parser.add_argument("--no-quit", action="store_true")
     args = parser.parse_args()
 
     app = App(args.port)
     try:
         app.wait_until_up(90)
-        state = quick_setup(app, args.setup_minutes)
-        if not args.audio:
+        before = tiny_model_first(app, args.audio, args.expect)
+        state = None if args.only_tinyasr else quick_setup(app, args.setup_minutes)
+        if state is None:
+            app.say("asked for TinyASR only: setup and the larger speech model not tried")
+        elif not args.audio:
             app.say("no recording given: transcription not tried")
         elif not state["hardware"]["ffmpeg"]:
             app.say("no FFmpeg on this computer: transcription not tried")
         else:
             model = next(item["target"].split(":", 1)[1] for item in state["quick_setup"]["items"]
                          if item["target"].startswith("model:") and "diar" not in item["target"])
-            transcribe(app, args.audio, args.expect, 15.0, model)
+            transcribe(app, args.audio, args.expect, 15.0, model, speaker_labels=True, meetings=before + 1)
+            # And the two together, as on a computer that has both: TinyASR writes, speaker labels name the voices.
+            app.call("/api/models/download", {"model_id": TINY_PACK})
+            follow_downloads(app, 10, "The TinyASR pack")
+            transcribe(app, args.audio, args.expect, 5.0, TINY_PACK, speaker_labels=True, meetings=before + 2)
         if not args.no_quit:
             app.call("/api/quit", {})
             if not app.wait_until_gone(60):

@@ -9,6 +9,8 @@ export interface HardwareInfo {
   gpu_label: string
   vram_gb: number
   llama_server: string
+  /** The small program that runs TinyASR, part of the app itself; '' in a copy that came without it. */
+  tinyasr: string
   ffmpeg: string
   diarize_runtime: { available: boolean; source: 'app' | 'bundled' | ''; missing: string[] }
   windows_loopback_ready: boolean
@@ -18,7 +20,7 @@ export interface HardwareInfo {
 export interface ModelItem {
   id: string
   kind: 'asr' | 'llm' | 'diarize'
-  family: 'cohere' | 'qwen_asr' | 'llm' | 'nemotron_diarize'
+  family: 'cohere' | 'qwen_asr' | 'tinyasr' | 'llm' | 'nemotron_diarize'
   name: string
   tagline: string
   repo_id: string
@@ -29,6 +31,8 @@ export interface ModelItem {
   supports_clean: boolean
   supports_language_pin: boolean
   supports_context_prompt: boolean
+  /** The languages a TinyASR pack writes, as [code, name]; empty for every other model. */
+  language_options: [string, string][]
   installed: boolean
   recommended: boolean
 }

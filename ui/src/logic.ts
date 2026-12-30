@@ -75,8 +75,16 @@ export function speakerCounts(lines: TranscriptLine[]): { who: string; count: nu
   return [...map.entries()].map(([who, count]) => ({ who, count, last: who === lastWho }))
 }
 
-export function hasReadyAsr(catalog: ModelItem[], llamaServerPath: string): boolean {
-  return Boolean(llamaServerPath) && catalog.some((m) => m.kind === 'asr' && m.installed)
+/** What runs the speech models: the engine, and for TinyASR the small program that comes with the app. */
+export type Runners = Pick<HardwareInfo, 'llama_server' | 'tinyasr'>
+
+/** Whether this computer has what runs the model: a TinyASR pack needs no engine, every other model does. */
+export function canRun(model: Pick<ModelItem, 'family'>, hw: Runners): boolean {
+  return Boolean(model.family === 'tinyasr' ? hw.tinyasr : hw.llama_server)
+}
+
+export function hasReadyAsr(catalog: ModelItem[], hw: Runners): boolean {
+  return catalog.some((m) => m.kind === 'asr' && m.installed && canRun(m, hw))
 }
 
 export function firstInstalledModel(catalog: ModelItem[], kind: ModelItem['kind'], preferred: string): string {
@@ -85,11 +93,67 @@ export function firstInstalledModel(catalog: ModelItem[], kind: ModelItem['kind'
   return found ? found.id : preferred
 }
 
+/** The speech model to record with: the saved one when it can run here, else the first that can. */
+export function speechModelToUse(catalog: ModelItem[], hw: Runners, preferred: string): string {
+  const ready = catalog.filter((m) => m.kind === 'asr' && m.installed && canRun(m, hw))
+  if (ready.some((m) => m.id === preferred)) return preferred
+  return ready.length ? ready[0].id : firstInstalledModel(catalog, 'asr', preferred)
+}
+
+/** A language code as it is compared: "sr_latn" and "SR-Latn" are the same code. */
+function plainCode(code: string): string {
+  return code.trim().toLowerCase().replace(/_/g, '-')
+}
+
+/** "uz" of "uz-Cyrl", "sr" of "sr_latn": the language of a code, without how it is written or where. */
+function baseLanguage(code: string): string {
+  return plainCode(code).split('-')[0]
+}
+
+/**
+ * The language a recording is made in, for the model chosen. A TinyASR pack writes one of its own
+ * languages and never guesses, so there is always one: the saved language when the pack has it,
+ * else the pack's first. Cohere takes a language from its own list, or detects it.
+ */
+export function meetingLanguage(spec: Pick<ModelItem, 'family' | 'language_options'> | undefined, saved: string): string {
+  if (spec?.family === 'tinyasr') {
+    const codes = spec.language_options.map(([code]) => code)
+    const wanted = plainCode(saved)
+    const same = codes.find((code) => plainCode(code) === wanted)
+    return same ?? codes.find((code) => wanted !== '' && baseLanguage(code) === baseLanguage(wanted)) ?? codes[0] ?? ''
+  }
+  if (spec?.family === 'cohere') return COHERE_LANGUAGES.some(([code]) => code === saved) ? saved : ''
+  return saved
+}
+
+export interface TinyLanguage {
+  code: string
+  label: string
+  /** The pack to download for it. */
+  pack: string
+}
+
+/** Every language TinyASR offers, by name, each with the first pack that has it. */
+export function tinyLanguages(catalog: ModelItem[]): TinyLanguage[] {
+  const found = new Map<string, TinyLanguage>()
+  for (const m of catalog) {
+    if (m.family !== 'tinyasr') continue
+    for (const [code, label] of m.language_options) {
+      if (!found.has(code)) found.set(code, { code, label, pack: m.id })
+    }
+  }
+  return [...found.values()].sort((a, b) => a.label.localeCompare(b.label, 'en'))
+}
+
+/** How many languages those are, where "Arabic (Egyptian)" and "Arabic (Gulf)" count as one. */
+export function tinyLanguageCount(languages: readonly TinyLanguage[]): number {
+  return new Set(languages.map((lang) => baseLanguage(lang.code))).size
+}
+
 export type SetupStep = 1 | 2 | 3 | 4
 
-export function initialSetupStep(catalog: ModelItem[], hw: Pick<HardwareInfo, 'llama_server'>): SetupStep {
-  if (!hw.llama_server) return 1
-  if (!catalog.some((m) => m.kind === 'asr' && m.installed)) return 2
+export function initialSetupStep(catalog: ModelItem[], hw: Runners): SetupStep {
+  if (!hasReadyAsr(catalog, hw)) return hw.llama_server ? 2 : 1
   if (!catalog.some((m) => m.kind === 'diarize' && m.installed)) return 3
   return 2
 }
@@ -117,7 +181,7 @@ export function needsMacAudioTool(hw: Pick<HardwareInfo, 'os' | 'ffmpeg'>): bool
 }
 
 export function canRecord(state: Pick<AppStateSnapshot, 'catalog' | 'hardware'>): boolean {
-  return hasReadyAsr(state.catalog, state.hardware.llama_server) && !needsMacAudioTool(state.hardware)
+  return hasReadyAsr(state.catalog, state.hardware) && !needsMacAudioTool(state.hardware)
 }
 
 // ---- the running session -----------------------------------------------------------------------
@@ -170,10 +234,12 @@ export function fileProgress(live: Pick<LiveSession, 'audio_seconds' | 'total_se
 }
 
 /** Why a recording cannot be started right now, or '' when it can. */
-export function startBlocked(state: Pick<AppStateSnapshot, 'busy' | 'live' | 'download'>, asrModel: string): string {
+export function startBlocked(state: Pick<AppStateSnapshot, 'busy' | 'live' | 'download' | 'catalog'>, asrModel: string): string {
   if (isRunning(state.live)) return 'A recording is already running. Stop it first.'
   if (state.busy) return 'Something is still being written. You can start as soon as that has finished.'
-  if (installStatus('runtime:llama-server', false, state.download) !== 'todo') {
+  // A TinyASR pack does not run in the engine, so an engine on its way in does not hold it up.
+  const needsEngine = state.catalog.find((m) => m.id === asrModel)?.family !== 'tinyasr'
+  if (needsEngine && installStatus('runtime:llama-server', false, state.download) !== 'todo') {
     return 'The engine is still being installed. You can start as soon as that has finished.'
   }
   if (installStatus(`model:${asrModel}`, false, state.download) !== 'todo') {

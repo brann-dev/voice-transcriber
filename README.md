@@ -40,6 +40,8 @@ The app opens on **Setup**. Press **Download & install** under *Quick setup*: it
 
 Everything is downloaded once, from GitHub and Hugging Face, and kept on your computer. After that the app works without the internet.
 
+**A small or old computer, or a slow connection?** Press **Use TinyASR instead** on that page. TinyASR is a speech model of about 40 MB that runs on any computer, without the engine and without a graphics card. It is less accurate than the other speech models, so take it when those are too much for the computer or for the connection.
+
 ## Use
 
 - **Record a meeting:** open **Record & Files** and start the recording. Wear headphones, so that your microphone does not also pick up the other people from your speakers. Stop when the meeting is over; the transcript is saved as you go.
@@ -58,6 +60,9 @@ Quick setup picks one for you. To choose yourself, open **Choose models yourself
 | Cohere Transcribe 2.0 Nano | Laptops without a graphics card | 14 | 0.5 GB |
 | Qwen3-ASR 1.7B | Other languages, and spelling hints for names and jargon. Wants a graphics card with 4 GB or more | 52 | 2.5 GB |
 | Qwen3-ASR 0.6B | The same on a laptop | 52 | 1.0 GB |
+| TinyASR | Small and old computers, slow connections, and languages the others do not have. Less accurate, and it writes one language per recording | 73, in packs of one to six | About 40 MB a pack |
+
+[TinyASR](https://github.com/dkaraush/tinyasr) is Telegram's speech model. It needs no engine and no graphics card, so it is ready a few seconds after you pick a language. It has no mode that leaves out "um" and "uh" and takes no spelling hints, and it does not find out the language by itself: it writes down the one you chose on the Record page, and speech in another language is left out or written wrongly. Several packs can be on the computer at once.
 
 ## Where your things are
 
@@ -76,13 +81,14 @@ Uninstalling the app leaves this folder alone, so your transcripts stay. Delete 
 - **A model "does not fit in the memory that is free right now":** another program is using the graphics card or the memory. Close games and other heavy programs, or switch to a lighter speech model under Setup.
 - **The other people stop appearing in the transcript after you switched headphones or speakers:** stop the recording and start it again, so that it follows the new ones.
 - **Nothing is written down from the microphone:** check that it is not muted and that the right one is chosen on the Record page. The level bars there move when sound arrives.
+- **TinyASR writes nothing down, or nonsense:** it writes one language only. Check **Meeting language** on the Record page, and add the pack of the language that is spoken under Setup.
 - **Any error:** the message has **Details** to open. Copy what it says when you ask for help.
 
 ---
 
 ## For developers
 
-The backend is plain Python (3.11 or newer, standard library only) and serves a React page on `127.0.0.1`; the models run in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which the app downloads. The built page is checked in under `transcriber/static/`, so Node is only needed to change the UI.
+The backend is plain Python (3.11 or newer, standard library only) and serves a React page on `127.0.0.1`; the models run in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`, which the app downloads. TinyASR is the exception: it runs in `vt-tinyasr`, a small program that is built with the app (see below). The built page is checked in under `transcriber/static/`, so Node is only needed to change the UI.
 
 ```bash
 python3 launcher.py --no-tray        # http://127.0.0.1:9965, Ctrl+C to stop
@@ -96,6 +102,7 @@ The tray icon needs `pip install -r requirements-base.txt` (on Windows `requirem
 | `--data-dir FOLDER` or `VT_DATA_DIR` | Another folder for transcripts, models and settings |
 | `--port N` | Another port. A second start on the same data folder opens the running copy instead |
 | `VT_LLAMA_SERVER`, `VT_FFMPEG` | Use a `llama-server` or `ffmpeg` you already have |
+| `VT_TINYASR` | Use a `vt-tinyasr` built elsewhere |
 | `VT_STATIC_DIR` | Serve another build of the page |
 | `VT_ASSUME_NO_VC_RUNTIME=1` | Windows: act as if Microsoft's Visual C++ runtime were missing, to try the step that adds it |
 
@@ -109,10 +116,20 @@ npm run typecheck && npm test
 npm run build                     # writes transcriber/static/
 ```
 
+### TinyASR
+
+TinyASR is a Rust library (Apache 2.0) and publishes no programs to download, so the app brings its own: `native/tinyasr-runner` is a small program around the library that the app starts for a recording and talks to over stdin and stdout.
+
+```bash
+python3 packaging/build_tinyasr.py   # needs git and Rust 1.85 or newer (https://rustup.rs)
+```
+
+That fetches TinyASR's source at one fixed commit, builds `vt-tinyasr` and puts it into `.build-assets/tinyasr/`, where the app run from the sources finds it. Without it the app works as before and leaves TinyASR out of Setup. The library and the model files belong together: to move to a newer TinyASR, change `SOURCE_COMMIT` in `packaging/build_tinyasr.py` and `TINYASR_REVISION` in `transcriber/catalog.py` in the same commit, and check the list of packs there against the new files.
+
 ### Building and releasing
 
-`packaging\build-windows.ps1` builds `dist\installer\VoiceTranscriber-Setup.exe` on Windows (Python 3.12, Node 22 and [Inno Setup 6](https://jrsoftware.org/isinfo.php)). With `-IncludeDiarize` the installer carries PyTorch for speaker labels itself instead of fetching it later.
+`packaging\build-windows.ps1` builds `dist\installer\VoiceTranscriber-Setup.exe` on Windows (Python 3.12, Node 22, Rust and [Inno Setup 6](https://jrsoftware.org/isinfo.php)). With `-IncludeDiarize` the installer carries PyTorch for speaker labels itself instead of fetching it later.
 
 The engine and PyTorch are built on Microsoft's Visual C++ runtime, which a fresh Windows does not have. The build takes that runtime's files from the Visual Studio on the build computer (`VC\Redist`, the files Microsoft lists as redistributable) and packs them into the installer unchanged; passing them on falls under the license terms of that Visual Studio. On a Windows without the runtime the app puts them beside the engine and the voice software, where only those two use them, and nobody is asked anything. A build made without Visual Studio has no such files (`-RequireVcRuntime` makes that an error): its app, like one run from the sources, asks Microsoft's own installer for the runtime, and Windows asks for permission once.
 
-A tag `vX.Y.Z` makes GitHub Actions build the Windows installer, the Mac app and the Linux bundle and publish them as a release. Before that, each build is used the way a new user would use it, by `packaging/smoke_test.py`: set up from nothing with real downloads, a short recording written down with speaker labels, quit. A release is only published when that worked on Windows and Linux. The version is the one line in `transcriber/__init__.py` (and `pyproject.toml`).
+A tag `vX.Y.Z` makes GitHub Actions build the Windows installer, the Mac app and the Linux bundle and publish them as a release. Before that, each build is used the way a new user would use it, by `packaging/smoke_test.py`: a short recording written down with nothing but a TinyASR pack, then set up from nothing with real downloads, the recording written down again with speaker labels, quit. A release is only published when that worked on Windows and Linux. The version is the one line in `transcriber/__init__.py` (and `pyproject.toml`).

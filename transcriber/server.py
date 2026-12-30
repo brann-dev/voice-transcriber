@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, capture, catalog, downloader, hardware, llm, paths, session
+from . import __version__, capture, catalog, downloader, hardware, llm, paths, session, tinyasr
 
 MAX_JSON_BYTES = 1_000_000
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024   # a long video call is several gigabytes
@@ -241,9 +241,13 @@ class AppState:
     def _require_ready(self, asr_model: str) -> None:
         """Say what is missing in words that point at Setup, before anything is loaded."""
         name = catalog.MODEL_BY_ID[asr_model].name
-        if self.downloads.busy_with("runtime:llama-server"):
+        if catalog.MODEL_BY_ID[asr_model].family == "tinyasr":
+            # TinyASR runs in the small program that comes with the app, and needs no engine.
+            if not paths.find_tinyasr():
+                raise RuntimeError(tinyasr.NOT_IN_THIS_COPY)
+        elif self.downloads.busy_with("runtime:llama-server"):
             raise RuntimeError("The engine is still being installed. Wait until Setup has finished.")
-        if not paths.find_llama_server(self.root):
+        elif not paths.find_llama_server(self.root):
             raise RuntimeError("The engine is not installed yet. Open Setup and press Install.")
         if self.downloads.busy_with(f"model:{asr_model}"):
             raise RuntimeError(f"{name} is still downloading. Wait until Setup has finished.")
@@ -276,6 +280,9 @@ class AppState:
 
             clean_mode = bool(body.get("clean_mode", settings["clean_mode"]))
             language = str(body.get("language", settings["language"]) or "").strip().lower()
+            if catalog.MODEL_BY_ID[asr_model].family == "tinyasr":
+                # Remembered as the pack spells it ("zh-Hant"), so the page shows the same choice next time.
+                language = catalog.pack_language(catalog.MODEL_BY_ID[asr_model], language)
             context_prompt = str(body.get("context_prompt", settings["context_prompt"]) or "").strip()[:500]
             enable_diarize = bool(body.get("diarize", settings["diarize"]))
             keep_audio = bool(body.get("keep_audio", settings["keep_audio"]))

@@ -435,17 +435,21 @@ class MeetingSession:
         self._trouble = ""              # why a recording could not be read, or not to its end
         self._said: set[str] = set()    # troubles that were told of already
         self._mic_heard = 0             # tenths of a second in which the microphone heard something
+        self._unwritten = 0.0           # seconds of sound that gave no words, while no line is written yet
         self._stopping_early = False    # Stop was pressed, as against a recording that came to its end
         self._sources: list[_Source] = []
         self._streams: list[capture.AudioStream] = []
         self._diarizers: list[diarize.Diarizer] = []
 
         spec = catalog.MODEL_BY_ID[asr_model]
+        if spec.family == "tinyasr":
+            # A pack writes in exactly one of its languages: the one chosen, else its first.
+            self.language = language = catalog.pack_language(spec, language)
         bits = [spec.name]
         if clean_mode and spec.supports_clean:
             bits.append("clean")
         if language:
-            bits.append(language)
+            bits.append(dict(spec.language_options).get(language, language))
         if self.file_path:
             bits.append(self.display_name)
         else:
@@ -657,7 +661,7 @@ class MeetingSession:
         if self._asr_server_factory:
             self._asr_server = self._asr_server_factory()
         else:
-            server = asr.ASRServer(self.asr_model, root=self.root)
+            server = asr.open_server(self.asr_model, root=self.root)
             with self._lock:
                 self._asr_server, self._loading = server, True
             self._check_stop()
@@ -899,17 +903,24 @@ class MeetingSession:
                     return
                 take(*waiting.popleft(), speaker or 0)
 
+        last = False                # a recording's leftover was filled up to a whole frame: nothing follows it
         while not self._stopping.is_set():
             chunk = stream.read(timeout=0.3)
             if chunk is None:
-                if not live or self._stopping.is_set():
+                if self._stopping.is_set() or (not live and not unread):
                     break
-                # A device that keeps dying the moment it is opened is not coming back.
-                short_lives = short_lives + 1 if time.monotonic() - opened < 10 else 1
-                fresh = self._reopen(source) if short_lives <= 3 else None
-                if fresh is None:
-                    break
-                stream, opened, chunk = fresh, time.monotonic(), b""
+                if not live:
+                    # A recording seldom ends on a full tenth of a second. What is left over is heard too,
+                    # filled up with silence: a word spoken right up to the end would lose its last sound,
+                    # and a small speech model then leaves out the whole word.
+                    chunk, last = bytes(FRAME * 2 - len(unread)), True
+                else:
+                    # A device that keeps dying the moment it is opened is not coming back.
+                    short_lives = short_lives + 1 if time.monotonic() - opened < 10 else 1
+                    fresh = self._reopen(source) if short_lives <= 3 else None
+                    if fresh is None:
+                        break
+                    stream, opened, chunk = fresh, time.monotonic(), b""
             if live:
                 skip_long_gap(len(chunk))
             if chunk:
@@ -954,6 +965,8 @@ class MeetingSession:
                         voices.check(len(waiting), live)
                         drain_waiting()
                 drain_waiting()
+            if last:
+                break
 
         if not self._stopping.is_set():
             if live:
@@ -984,6 +997,18 @@ class MeetingSession:
                 with self._lock:
                     self._pending -= 1
                 self._notify_live(added)
+
+    def _nothing_written(self, seconds: float) -> None:
+        """A model that writes one language only writes nothing at all when another is spoken: say so, once."""
+        spec = catalog.MODEL_BY_ID[self.asr_model]
+        if spec.family != "tinyasr" or self.lines:
+            return
+        self._unwritten += seconds
+        if self._unwritten >= 45.0:
+            name = dict(spec.language_options).get(self.language, self.language)
+            self._say_once("language", f"Nothing has been written down so far. TinyASR writes one language only, and "
+                                       f"{name} is chosen. If another language is being spoken, stop, then choose it "
+                                       "under Options or pick another speech model.")
 
     def _transcribe_piece(self, item: tuple[datetime.datetime, str, bytes], count: int,
                           lang_seconds: collections.Counter[str]) -> int:
@@ -1025,6 +1050,7 @@ class MeetingSession:
             lang_seconds[detected] += seconds
         text = " ".join(text.split())       # one line each: a line break would end the line in the file
         if not text:
+            self._nothing_written(seconds)
             return 0
         with self._lock:
             self.lines.append({"time": f"{when:%H:%M:%S}", "who": who, "text": text})

@@ -1,4 +1,6 @@
-"""Unified local llama-server ASR engine for Cohere Transcribe 2.0/Nano and Qwen3-ASR."""
+"""Unified local llama-server ASR engine for Cohere Transcribe 2.0/Nano and Qwen3-ASR.
+
+TinyASR runs in a program of its own (tinyasr.py); open_server gives the right one for a model."""
 from __future__ import annotations
 
 import base64
@@ -15,7 +17,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from . import catalog, engine, paths
+from . import catalog, engine, paths, tinyasr
 
 RATE = 16000
 MAX_CHUNK_SECONDS = 28
@@ -31,9 +33,11 @@ NO_GRAPHICS_CARD = (
 
 def validate_language(model_id: str, code: str) -> str:
     code = (code or "").strip().lower()
+    spec = catalog.MODEL_BY_ID.get(model_id)
+    if spec and spec.family == "tinyasr":
+        return catalog.pack_language(spec, code)      # never "detect it": a pack writes in one language
     if not code:
         return ""
-    spec = catalog.MODEL_BY_ID.get(model_id)
     if spec and spec.family == "cohere":
         if code not in catalog.COHERE_LANGUAGES:
             supported = ", ".join(sorted(catalog.COHERE_LANGUAGES))
@@ -195,6 +199,14 @@ def transcribe_wav_via_server(
         text, detected = _parse_qwen_output(raw)
         return text, detected or language
     return raw, language
+
+
+def open_server(model_id: str, *, root: Path | None = None) -> Any:
+    """The engine that runs a speech model, not started yet: vt-tinyasr for TinyASR, llama-server for the rest."""
+    spec = catalog.MODEL_BY_ID.get(model_id)
+    if spec and spec.family == "tinyasr":
+        return tinyasr.TinyASRServer(model_id, root=root)
+    return ASRServer(model_id, root=root)
 
 
 class ASRServer:

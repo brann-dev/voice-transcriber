@@ -215,6 +215,7 @@ def detect_hardware(root: Path | None = None) -> dict[str, Any]:
 
     llama_path = paths.find_llama_server(root)
     ffmpeg_path = paths.find_ffmpeg(root)
+    tinyasr_path = paths.find_tinyasr()
     diarize_rt = detect_diarize_runtime(root)
 
     return {
@@ -230,6 +231,7 @@ def detect_hardware(root: Path | None = None) -> dict[str, Any]:
         "nvidia_gpus": nvidia,
         "llama_server": str(llama_path) if llama_path else "",
         "ffmpeg": str(ffmpeg_path) if ffmpeg_path else "",
+        "tinyasr": str(tinyasr_path) if tinyasr_path else "",
         "diarize_runtime": diarize_rt,
         "windows_loopback_ready": detect_windows_loopback_runtime() if sys.platform == "win32" else True,
         "data_dir": str(root or paths.data_dir()),

@@ -20,6 +20,8 @@ interface Props {
   state: AppStateSnapshot
   onRefresh: () => Promise<void>
   onFinish: () => void
+  /** Opens the tiny speech model in the steps below; left out where this copy of the app cannot run it. */
+  onChooseTiny?: () => void
 }
 
 /** How far the running download is, with what still waits behind it. */
@@ -56,7 +58,7 @@ function ItemState({ item, dl }: { item: QuickItem; dl: DownloadState }) {
 }
 
 /** The one card a newcomer needs: what will be installed, one button, and then "ready". */
-export function QuickSetup({ state, onRefresh, onFinish }: Props) {
+export function QuickSetup({ state, onRefresh, onFinish, onChooseTiny }: Props) {
   const { quick_setup: quick, download: dl, hardware: hw } = state
   const [choice, setChoice] = useState<Record<string, boolean>>({})
   const [starting, setStarting] = useState(false)
@@ -233,6 +235,15 @@ export function QuickSetup({ state, onRefresh, onFinish }: Props) {
           ) : null}
         </div>
       )}
+      {onChooseTiny && !dl.active ? (
+        <p className="hint">
+          A small or old computer, or a slow connection?{' '}
+          <button type="button" className="link-btn" onClick={onChooseTiny}>
+            Use TinyASR instead
+          </button>
+          : a speech model of about 40 MB that runs on anything, in exchange for some accuracy.
+        </p>
+      ) : null}
       <p className="hint small-print">
         Everything is downloaded once, from GitHub and Hugging Face, and kept on this computer. Nothing you record ever leaves it.
       </p>

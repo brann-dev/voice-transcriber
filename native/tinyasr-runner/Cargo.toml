@@ -1,0 +1,19 @@
+[package]
+name = "vt-tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Runs Telegram's TinyASR speech models for Voice Transcriber, as a program of its own."
+publish = false
+
+[dependencies]
+# Telegram's TinyASR (Apache-2.0). Its source is not kept in this repository:
+# packaging/build_tinyasr.py fetches it, at the commit named there, into vendor/tinyasr.
+tinyasr = { path = "vendor/tinyasr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

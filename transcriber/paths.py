@@ -123,6 +123,28 @@ def find_llama_server(root: Path | None = None) -> Path | None:
     return Path(on_path) if on_path else None
 
 
+def find_tinyasr() -> Path | None:
+    """Locate vt-tinyasr, the program that runs TinyASR: override env -> inside the installed app -> built from the sources -> PATH.
+
+    It comes with the app and is not downloaded: TinyASR publishes no programs, so each build of
+    the app makes its own (packaging/build_tinyasr.py).
+    """
+    exe = "vt-tinyasr.exe" if sys.platform == "win32" else "vt-tinyasr"
+    override = os.environ.get("VT_TINYASR", "").strip()
+    if override and Path(override).is_file():
+        return Path(override)
+    candidates: list[Path] = []
+    frozen = getattr(sys, "_MEIPASS", None)
+    if frozen:
+        candidates.append(Path(frozen) / "tinyasr" / exe)
+    candidates.append(Path(__file__).resolve().parent.parent / ".build-assets" / "tinyasr" / exe)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    on_path = shutil.which(exe)
+    return Path(on_path) if on_path else None
+
+
 def find_ffmpeg(root: Path | None = None) -> Path | None:
     """Locate ffmpeg executable: override env -> app bin/ffmpeg -> PATH -> Homebrew's folders on a Mac."""
     exe = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"

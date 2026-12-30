@@ -60,9 +60,12 @@ jobs:
           npm test
           npm run build
 
-  # Each build is then used as a new user would use it: set up from nothing with real downloads,
-  # a recording written down with speaker labels, quit (packaging/smoke_test.py). Nothing is
-  # released that did not do that on Windows and Linux.
+  # Each build is then used as a new user would use it: first with nothing but a TinyASR pack, then
+  # set up from nothing with real downloads, a recording written down with speaker labels, quit
+  # (packaging/smoke_test.py). Nothing is released that did not do that on Windows and Linux.
+  #
+  # Every build makes its own vt-tinyasr, the program that runs TinyASR (packaging/build_tinyasr.py,
+  # with the Rust that GitHub's machines come with): TinyASR publishes none to download.
   build-windows:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -132,10 +135,14 @@ jobs:
           (cd ui && npm ci --no-audit --no-fund && npm run build)
           python -m pip install -r requirements-base.txt pyinstaller
           python packaging/make_icon.py .build-assets
+          python packaging/build_tinyasr.py
+          # As a binary, so that it lands where a Mac app keeps its programs and is signed with them.
           python -m PyInstaller --noconfirm --clean --windowed --name VoiceTranscriber \
             --icon .build-assets/icon.png \
             --add-data "transcriber/static:transcriber/static" \
             --add-data "transcriber/diarize_worker.py:transcriber" \
+            --add-binary ".build-assets/tinyasr/vt-tinyasr:tinyasr" \
+            --add-data ".build-assets/tinyasr/LICENSE-tinyasr.txt:tinyasr" \
             --hidden-import transcriber.diarize_worker \
             launcher.py
           # macOS ends an app that opens the microphone without having said what for.
@@ -172,11 +179,15 @@ jobs:
         run: |
           (cd ui && npm ci --no-audit --no-fund && npm run build)
           python -m pip install -r requirements-base.txt pyinstaller
+          python packaging/build_tinyasr.py
           python -m PyInstaller --noconfirm --clean --name voice-transcriber \
             --add-data "transcriber/static:transcriber/static" \
             --add-data "transcriber/diarize_worker.py:transcriber" \
+            --add-binary ".build-assets/tinyasr/vt-tinyasr:tinyasr" \
+            --add-data ".build-assets/tinyasr/LICENSE-tinyasr.txt:tinyasr" \
             --hidden-import transcriber.diarize_worker \
             launcher.py
+          test -x dist/voice-transcriber/_internal/tinyasr/vt-tinyasr
           tar -czf dist/VoiceTranscriber-linux-x64.tar.gz -C dist voice-transcriber
       - name: Use it as a new user would
         run: |

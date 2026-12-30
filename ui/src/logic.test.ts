@@ -20,6 +20,7 @@ import {
   installStatus,
   keepNewerLive,
   knownDevice,
+  meetingLanguage,
   mergeLive,
   parseHash,
   parseInline,
@@ -32,11 +33,14 @@ import {
   speakerColorIndex,
   speakerCounts,
   splitError,
+  speechModelToUse,
   startBlocked,
+  tinyLanguageCount,
+  tinyLanguages,
 } from './logic'
 import type { DownloadState, HardwareInfo, LiveSession, ModelItem, QuickSetup, TranscriptLine } from './types'
 
-const model = (over: Partial<ModelItem>): ModelItem => ({
+const model = (over: Partial<ModelItem> = {}): ModelItem => ({
   id: 'cohere-2.0',
   kind: 'asr',
   family: 'cohere',
@@ -50,6 +54,7 @@ const model = (over: Partial<ModelItem>): ModelItem => ({
   supports_clean: true,
   supports_language_pin: true,
   supports_context_prompt: false,
+  language_options: [],
   installed: false,
   recommended: true,
   ...over,
@@ -99,10 +104,71 @@ describe('formatting helpers', () => {
 })
 
 describe('setup readiness helpers', () => {
+  const engine = { llama_server: '/bin/llama-server', tinyasr: '' }
+  const tinyOnly = { llama_server: '', tinyasr: '/app/vt-tinyasr' }
+  const nothing = { llama_server: '', tinyasr: '' }
+  const tiny = (over: Partial<ModelItem> = {}) =>
+    model({
+      id: 'tinyasr-en-ru-uk',
+      family: 'tinyasr',
+      name: 'TinyASR English, Russian, Ukrainian (Tiny)',
+      min_vram_gb: 0,
+      recommended: false,
+      language_options: [['en', 'English'], ['ru', 'Russian'], ['uk', 'Ukrainian']],
+      ...over,
+    })
+
   it('requires both llama-server and at least one installed ASR model', () => {
-    expect(hasReadyAsr([model({ installed: false })], '/bin/llama-server')).toBe(false)
-    expect(hasReadyAsr([model({ installed: true })], '')).toBe(false)
-    expect(hasReadyAsr([model({ installed: true })], '/bin/llama-server')).toBe(true)
+    expect(hasReadyAsr([model({ installed: false })], engine)).toBe(false)
+    expect(hasReadyAsr([model({ installed: true })], nothing)).toBe(false)
+    expect(hasReadyAsr([model({ installed: true })], engine)).toBe(true)
+  })
+
+  it('counts a TinyASR pack as ready without the engine, and only where the app can run it', () => {
+    expect(hasReadyAsr([tiny({ installed: true })], tinyOnly)).toBe(true)
+    expect(hasReadyAsr([tiny({ installed: false })], tinyOnly)).toBe(false)
+    expect(hasReadyAsr([tiny({ installed: true })], engine)).toBe(false)
+    expect(hasReadyAsr([model({ installed: true })], tinyOnly)).toBe(false)
+  })
+
+  it('records with a speech model that can run here', () => {
+    const both = [model({ installed: true }), tiny({ installed: true })]
+    expect(speechModelToUse(both, tinyOnly, 'cohere-2.0')).toBe('tinyasr-en-ru-uk')
+    expect(speechModelToUse(both, engine, 'tinyasr-en-ru-uk')).toBe('cohere-2.0')
+    expect(speechModelToUse(both, { ...engine, tinyasr: '/app/vt-tinyasr' }, 'tinyasr-en-ru-uk')).toBe('tinyasr-en-ru-uk')
+    expect(speechModelToUse([model({ installed: true })], nothing, 'cohere-2.0')).toBe('cohere-2.0')
+  })
+
+  it('always has a language for a TinyASR pack, and the pack spells it', () => {
+    const pack = tiny()
+    expect(meetingLanguage(pack, '')).toBe('en')
+    expect(meetingLanguage(pack, 'uk')).toBe('uk')
+    expect(meetingLanguage(pack, 'ja')).toBe('en')
+    const chinese = tiny({ language_options: [['zh-Hans', 'Chinese (Simplified)'], ['zh-Hant', 'Chinese (Traditional)']] })
+    expect(meetingLanguage(chinese, 'zh-hant')).toBe('zh-Hant')
+    expect(meetingLanguage(chinese, 'zh')).toBe('zh-Hans')
+    const serbian = tiny({ language_options: [['bg', 'Bulgarian'], ['sr', 'Serbian (Cyrillic)'], ['sr_latn', 'Serbian (Latin)']] })
+    expect(meetingLanguage(serbian, 'sr-latn')).toBe('sr_latn')
+  })
+
+  it('gives the other models only a language they take', () => {
+    expect(meetingLanguage(model(), 'fr')).toBe('fr')
+    expect(meetingLanguage(model(), 'uk')).toBe('')
+    expect(meetingLanguage(model({ family: 'qwen_asr' }), 'uk')).toBe('uk')
+    expect(meetingLanguage(undefined, 'uk')).toBe('uk')
+  })
+
+  it('lists every TinyASR language once, by name, with the first pack that has it', () => {
+    const packs = [
+      tiny({ id: 'tinyasr-bn', language_options: [['bn', 'Bengali']] }),
+      tiny({ id: 'tinyasr-gu-bn', language_options: [['gu', 'Gujarati'], ['bn', 'Bengali']] }),
+      tiny({ id: 'tinyasr-ar', language_options: [['ar-EG', 'Arabic (Egyptian)'], ['ar-SA', 'Arabic (Gulf)']] }),
+      model(),
+    ]
+    const languages = tinyLanguages(packs)
+    expect(languages.map((lang) => lang.label)).toEqual(['Arabic (Egyptian)', 'Arabic (Gulf)', 'Bengali', 'Gujarati'])
+    expect(languages.find((lang) => lang.code === 'bn')?.pack).toBe('tinyasr-bn')
+    expect(tinyLanguageCount(languages)).toBe(3)
   })
 
   it('picks preferred model if installed, otherwise first installed fallback', () => {
@@ -116,11 +182,16 @@ describe('setup readiness helpers', () => {
 
   it('picks the right starting setup step based on what is installed', () => {
     const empty = [model({ id: 'cohere-2.0', installed: false }), model({ id: 'nemotron-3-diarization', kind: 'diarize', installed: false })]
-    expect(initialSetupStep(empty, { llama_server: '' })).toBe(1)
-    expect(initialSetupStep(empty, { llama_server: '/bin/llama-server' })).toBe(2)
+    expect(initialSetupStep(empty, nothing)).toBe(1)
+    expect(initialSetupStep(empty, engine)).toBe(2)
 
     const withAsr = [model({ id: 'cohere-2.0', installed: true }), model({ id: 'nemotron-3-diarization', kind: 'diarize', installed: false })]
-    expect(initialSetupStep(withAsr, { llama_server: '/bin/llama-server' })).toBe(3)
+    expect(initialSetupStep(withAsr, engine)).toBe(3)
+    expect(initialSetupStep(withAsr, nothing)).toBe(1)
+
+    // A TinyASR pack needs no engine: with one in place, the engine is no longer the step to open.
+    const withTiny = [tiny({ installed: true }), model({ id: 'nemotron-3-diarization', kind: 'diarize', installed: false })]
+    expect(initialSetupStep(withTiny, tinyOnly)).toBe(3)
 
     expect(
       friendlyHardwareSummary({ os: 'Windows', backend: 'cuda', gpu_label: 'RTX 4070 (12 GB VRAM)', tier: 'gpu_full' })
@@ -249,12 +320,15 @@ describe('progress of a recording', () => {
 
 describe('starting a recording', () => {
   it('says why it cannot start', () => {
-    const idle = { busy: '', live: null, download: download() }
+    const catalog = [model(), model({ id: 'tinyasr-en-ru-uk', family: 'tinyasr' })]
+    const idle = { busy: '', live: null, download: download(), catalog }
     expect(startBlocked(idle, 'cohere-2.0')).toBe('')
     expect(startBlocked({ ...idle, live: live({ phase: 'done' }) }, 'cohere-2.0')).toBe('')
     expect(startBlocked({ ...idle, live: live() }, 'cohere-2.0')).toContain('already running')
     expect(startBlocked({ ...idle, busy: 'Writing…' }, 'cohere-2.0')).toContain('being written')
-    expect(startBlocked({ ...idle, download: download({ active: true, target: 'runtime:llama-server' }) }, 'cohere-2.0')).toContain('engine')
+    const engineComing = { ...idle, download: download({ active: true, target: 'runtime:llama-server' }) }
+    expect(startBlocked(engineComing, 'cohere-2.0')).toContain('engine')
+    expect(startBlocked(engineComing, 'tinyasr-en-ru-uk')).toBe('')
     const other = download({ active: true, target: 'model:qwen3.5-4b' })
     expect(startBlocked({ ...idle, download: other }, 'cohere-2.0')).toBe('')
     const queued = download({ active: true, target: 'model:qwen3.5-4b', queue: [{ target: 'model:cohere-2.0', label: '' }] })

@@ -7,11 +7,13 @@ import {
   COHERE_LANGUAGES,
   RECORDING_EXTENSIONS,
   canRecord,
+  canRun,
   checkDroppedFile,
-  firstInstalledModel,
   formatBytes,
   isRunning,
   knownDevice,
+  meetingLanguage,
+  speechModelToUse,
   startBlocked,
 } from '../logic'
 import type { SetupStep } from '../logic'
@@ -49,13 +51,16 @@ export function MeetingTab({ state, uploader, onRefresh, onGoSetup, onOpenTransc
 
   const live = state.live
   const running = isRunning(live)
-  const installed = state.catalog.filter((m) => m.kind === 'asr' && m.installed)
+  // Only what can run here: a model that waits for the engine is not a choice yet.
+  const installed = state.catalog.filter((m) => m.kind === 'asr' && m.installed && canRun(m, state.hardware))
   const opts: AppSettings = { ...state.settings, ...draft }
-  opts.asr_model = firstInstalledModel(state.catalog, 'asr', opts.asr_model)
+  opts.asr_model = speechModelToUse(state.catalog, state.hardware, opts.asr_model)
   opts.mic_device = knownDevice(state.devices.mics, opts.mic_device)
   opts.speaker_device = knownDevice(state.devices.speakers, opts.speaker_device)
 
   const spec = installed.find((m) => m.id === opts.asr_model)
+  // The language as this model takes it: what was saved for one model need not exist in another.
+  opts.language = meetingLanguage(spec, opts.language)
   const speakerLabels = state.catalog.some((m) => m.kind === 'diarize' && m.installed)
   const uploading = uploader.upload
   const blocked = uploading ? 'A recording is being opened.' : startBlocked(state, opts.asr_model)
@@ -294,6 +299,31 @@ export function MeetingTab({ state, uploader, onRefresh, onGoSetup, onOpenTransc
                 <span className="hint">
                   Choosing the language gives the best accuracy. For meetings full of unusual names or abbreviations, a Qwen speech model takes
                   spelling hints.
+                </span>
+              </div>
+            ) : null}
+
+            {spec?.family === 'tinyasr' ? (
+              <div className="field">
+                <label htmlFor="lang-select">Meeting language</label>
+                <select
+                  id="lang-select"
+                  value={opts.language}
+                  onChange={(e) => void save({ language: e.target.value })}
+                  disabled={running || spec.language_options.length < 2}
+                >
+                  {spec.language_options.map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint">
+                  TinyASR writes down this one language and does not detect it: speech in another language is left out or written
+                  wrongly.{' '}
+                  <button type="button" className="link-btn" onClick={() => onGoSetup(2)}>
+                    Add another language in Setup
+                  </button>
                 </span>
               </div>
             ) : null}
